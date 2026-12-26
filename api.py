@@ -6,6 +6,7 @@ from typing import Literal
 from datetime import datetime, timezone
 from fastapi import FastAPI, Depends, HTTPException, Header, Response, Cookie
 from fastapi.staticfiles import StaticFiles
+from fastapi import Request
 from pydantic import BaseModel, AwareDatetime, Field, IPvAnyAddress, ConfigDict
 from pwdlib import PasswordHash
 from sqlalchemy import select, func, update, delete, inspect, text
@@ -91,6 +92,10 @@ def logout(response: Response, sid: str = Cookie("")):
     response.delete_cookie("sid")
     return {"ok": True}
 
+class ProcessCount(BaseModel):
+    process: str = Field(max_length=64)
+    connections: int = Field(ge=0,le=1000000)
+
 class Context(BaseModel):
     model_config = ConfigDict(extra="forbid",str_strip_whitespace=True)
     layer: Literal["application","api","network","host"]="application"
@@ -106,6 +111,13 @@ class Context(BaseModel):
     object_id: str = Field(default="",max_length=96)
     duration: float = Field(default=0,ge=0,le=86400)
     connections: int = Field(default=0,ge=0,le=1000000)
+    new_connections: int = Field(default=0,ge=0,le=1000000)
+    short_lived: int = Field(default=0,ge=0,le=1000000)
+    owners: int = Field(default=0,ge=0,le=1000000)
+    top_processes: list[ProcessCount] = Field(default_factory=list,max_length=5)
+    request_id: str = Field(default="",max_length=80)
+    process_id: int = Field(default=0,ge=0)
+    threads: int = Field(default=0,ge=0)
     destinations: int = Field(default=0,ge=0,le=1000000)
     ports: int = Field(default=0,ge=0,le=65536)
     processes: int = Field(default=0,ge=0,le=1000000)
@@ -132,9 +144,14 @@ class Event(BaseModel):
 def enqueue(c, data, source):
     if data.context.flow_features:
         from benchmark import FIELDS
-        if (data.kind!="flow" or set(data.context.flow_features)!=set(FIELDS)
+        from detector import flow_bundle
+        from pathlib import Path
+        if not Path("flow.joblib").exists():
+            raise HTTPException(503,"Flow model unavailable")
+        if (data.kind!="flow" or not set(flow_bundle()[3]).issubset(data.context.flow_features)
+                or not set(data.context.flow_features).issubset(FIELDS)
                 or any(not 0<=v<=1e25 for v in data.context.flow_features.values())):
-            raise HTTPException(422,"Expected a complete nonnegative UNSW flow vector")
+            raise HTTPException(422,"Expected nonnegative UNSW values for "+", ".join(flow_bundle()[3]))
     if data.ts.timestamp() > now()+60:
         raise HTTPException(422, "Time too far in future")
     values = data.model_dump()
@@ -150,8 +167,8 @@ def enqueue(c, data, source):
                                                    events.c.external == data.external)).first()
         if not existing:
             raise
-        if any(getattr(existing, k) != v for k, v in values.items()
-               if not (k=="context" and existing.context is None and v==Context().model_dump())):
+        if any((Context.model_validate(existing.context or {}).model_dump() if k=="context"
+                else getattr(existing,k)) != v for k,v in values.items()):
             raise HTTPException(409, "Event ID reused with different data")
         return {"id": existing.id, "duplicate": True}
     return {"id": key, "duplicate": False}
@@ -236,10 +253,28 @@ def incident(c, key):
     return case
 
 @app.get("/api/incidents/{key}")
-def details(key: str, who=Depends(user), sid: str=Cookie("")):
+def details(key: str, request: Request, who=Depends(user), sid: str=Cookie("")):
     with engine.begin() as c:
         case = incident(c, key)
-        observe(c,who,"access","/incidents/"+key,sid)
+        import threading
+        trace=uid()
+        client_ip=request.client.host if request.client else "127.0.0.1"
+        try:
+            from ipaddress import ip_address
+            ip_address(client_ip)
+        except ValueError:
+            client_ip="127.0.0.1"
+        for layer,meta_fields in [
+            ("api",dict(method=request.method,status=200,object_id=key)),
+            ("network",dict(protocol="HTTP/"+request.scope["http_version"],
+                            port=request.client.port if request.client else 0,
+                            destination=request.url.hostname or "localhost")),
+            ("host",dict(process_id=os.getpid(),threads=threading.active_count())),
+        ]:
+            enqueue(c,Event(external=uid(),actor=who,kind="access",ip=client_ip,
+                ts=datetime.now(timezone.utc),target="/incidents/"+key,
+                context=Context(layer=layer,client="sentinel",token_fingerprint=digest(sid),
+                                request_id=trace,**meta_fields)),"console")
         timeline = select(events).where(events.c.id.in_(case.evidence["event_ids"])).order_by(events.c.ts, events.c.external)
         return dict(events=rows(c, timeline), history=rows(c, select(audit).where(
             audit.c.target == key).order_by(audit.c.ts)))
@@ -255,7 +290,9 @@ def benchmark_report(who=Depends(user)):
     import json
     from pathlib import Path
     path=Path("benchmark.json")
-    return json.loads(path.read_text()) if path.exists() else {}
+    if not path.exists():
+        return {}
+    return dict(json.loads(path.read_text()),installed=Path("flow.joblib").is_file())
 
 class Review(BaseModel):
     opinion: Literal["suspicious", "looks legitimate"] = "suspicious"

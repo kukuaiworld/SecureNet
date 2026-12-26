@@ -14,12 +14,24 @@ async function until(check){
   throw Error('Timeout waiting for '+check)
 }
 let cookie=''
+const notifications=[]
+w.Notification=class {
+  static permission='granted'
+  static async requestPermission(){return this.permission}
+  constructor(title,options){notifications.push(options)}
+}
+let testAlert=false
 w.requestAnimationFrame=fn=>w.setTimeout(fn,0)
 w.Element.prototype.scrollIntoView=()=>{}
 w.fetch=async(path,options)=>{
   const response=await fetch(new URL(path,url),{...options,redirect:'error',
     headers:{...options.headers,cookie}})
   if(response.headers.has('set-cookie'))cookie=response.headers.get('set-cookie').split(';')[0]
+  if(testAlert&&path.startsWith('/api/dashboard')&&response.ok){
+    const data=await response.json()
+    data.incidents.unshift({...data.incidents[0],id:'ui-fixture',status:'open',title:'Notification test',score:92})
+    return Response.json(data)
+  }
   return response
 }
 try{
@@ -64,9 +76,15 @@ try{
   page('Models')
   await until(()=>get('details'))
   assert.match(w.document.body.textContent,/UNSW-NB15/)
+  Array.from(w.document.querySelectorAll('button')).find(b=>b.textContent==='Enable desktop alerts').click()
+  await until(()=>w.document.body.textContent.includes('Mute desktop alerts'))
+  testAlert=true
+  await until(()=>notifications.some(n=>n.tag==='ui-fixture'))
+  assert.match(get('.notice').textContent,/Notification test/)
+  testAlert=false
   get('header > button').click()
   await until(()=>get('input[type=password]'))
-  console.log('Passed viewer login, activity window, event drill-down, risk filter, evidence and logout')
+  console.log('Passed login, activity, risk, evidence, monitoring, sessions, benchmark, simulated notification and logout')
 }finally{
   if(cookie)await w.fetch('/api/logout',{method:'POST'})
   w.close()

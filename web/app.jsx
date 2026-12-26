@@ -68,7 +68,7 @@ function Drawer({row,close,run,role}){
   return <div className="shade" onClick={close}><aside onClick={e=>e.stopPropagation()}>
     <button className="quiet right" onClick={close} aria-label="Close"><X/></button><small>INCIDENT / {row.id.slice(0,8)}</small>
     <h2>{row.title}</h2><p>{row.actor} · {row.source} · Risk {row.score}/100</p>
-    <p>{row.score>=90?'High':row.score>=75?'Elevated':'Moderate'} severity · Correlation {row.evidence.confidence||'actor + time'} · {row.evidence.layers?.join(' + ')}</p>
+    <p>{row.score>=90?'High':row.score>=75?'Elevated':'Moderate'} severity · Correlation {row.evidence.link_basis||row.evidence.confidence||'actor + time'} · {row.evidence.layers?.join(' + ')}</p>
     {Object.entries(row.evidence.deviations||{}).map(([k,v])=><article key={k}><b>{k}</b>{Object.entries(v).map(([field,value])=>field+' '+value).join(' · ')}</article>)}
     <h3>Evidence</h3>{Object.entries(row.evidence.signals).map(([k,v])=><div className="line" key={k}>{k}<b>{v}</b></div>)}
     {row.source!=='windows'&&<div className="line">Isolation Forest · {row.version.slice(0,8)}<b>{row.evidence.anomaly}</b></div>}
@@ -106,13 +106,17 @@ function Monitoring({data}){
   const live=host && data.clock-host.ts<55
   const ctx=host?.context
   const net=flow?.context
-  const samples=data.sensors.find(e=>e.kind==='flow' && e.features)?.features.baseline_samples??0
+  const features=data.sensors.find(e=>e.kind==='flow' && e.features)?.features||{}
+  const samples=features.baseline_samples??0
   return <><section><h2>Windows collector</h2>
     <p className={live?'live':'down'}>{live?'Collecting locally':host?'No recent sample':'Waiting for first sample'} {host&&' · '+time(host.ts)}</p>
     {host&&<p>Device {ctx.device} · Security log {ctx.security_log?'connected':'unavailable'} · Defender log {ctx.defender_log?'connected':'unavailable'}</p>}
     {net&&<div className="metrics">{[['Processes',ctx?.processes],['New processes',ctx?.started],['TCP connections',net.connections],['Destinations',net.destinations],['Remote ports',net.ports],['Sent (KB)',Math.round(net.sent/1024)],['Received (KB)',Math.round(net.received/1024)]].map(([k,v])=><div key={k}><small>{k}</small><strong>{v}</strong></div>)}</div>}
     {net&&<small>Transfer across all interfaces in {net.duration}s. TCP counts are snapshots.</small>}
     {net&&<p>{samples<20?'Learning baseline · '+samples+' of 20 samples':'Device baseline active · '+samples+' prior samples'} · Rolling hour</p>}
+    {live&&<p>Isolation Forest · {features.device_anomaly!=null?'Score '+features.device_anomaly+' / cutoff '+Math.max(.5,features.device_limit):'Learning from local traffic ('+samples+'/40)'}</p>}
+    {net?.top_processes?.length>0&&<><p>{net.new_connections} new TCP connections · {net.short_lived} short observed lifetimes · {net.owners} owners</p>
+    <div className="metrics">{net.top_processes.map((v,i)=><div key={i}><small>{v.process}</small><strong>{v.connections}</strong></div>)}</div></>}
   </section><section><h2>Network history</h2>
   <div className="scroll"><table><thead><tr>{['Time','TCP','Destinations','Ports','Bytes sent','Bytes received'].map(k=><th key={k}>{k}</th>)}</tr></thead>
   <tbody>{data.sensors.filter(e=>e.kind==='flow').map(e=><tr key={e.ts}><td>{time(e.ts)}</td>{['connections','destinations','ports','sent','received'].map(k=><td key={k}>{e.context[k].toLocaleString()}</td>)}</tr>)}</tbody></table></div></section></>
@@ -129,7 +133,7 @@ function Sessions({data}){
   return <section><h2>Recent sessions</h2>{data.sessions.map(s=><div key={s.session}>
     <button className="sessionRow" aria-expanded={key===s.session} onClick={()=>{show([]);choose(key===s.session?'':s.session)}}>
       <ChevronRight/>{s.session}<small>{time(s.end)} · {s.count} events · Peak risk {s.risk}</small>
-    </button>{key===s.session&&(items?items.map(e=><article key={e.id}><small>{time(e.ts)} · {e.context?.layer||e.source} · {e.ip}</small><b>{e.kind.replaceAll('_',' ')} · {e.target}</b>{e.context?.method} {e.context?.status||''} {e.context?.destination} · Risk {e.score}</article>):'Unable to load session')}
+    </button>{key===s.session&&(items?items.map(e=><article key={e.id}><small>{time(e.ts)} · {e.context?.layer||e.source} · {e.ip}</small><b>{e.kind.replaceAll('_',' ')} · {e.target}</b>{e.context?.method} {e.context?.status||''} {e.context?.destination} {e.context?.request_id&&' · Request '+e.context.request_id.slice(0,10)} {e.context?.process_id>0&&' · PID '+e.context.process_id} · Risk {e.score}</article>):'Unable to load session')}
   </div>)}</section>
 }
 function Benchmark(){
@@ -139,7 +143,10 @@ function Benchmark(){
   return <section><h2>UNSW-NB15 · Offline flow evaluation</h2>
   <p>{result.test.toLocaleString()} test flows · Excluded family {result.excluded} ({result.unseen_count} flows)</p>
   <div className="metrics">{['precision','recall','f1','average_precision','false_positive_rate','unseen_recall'].map(k=><div key={k}><small>{k.replaceAll('_',' ')}</small><strong>{(100*result[k]).toFixed(1)}%</strong></div>)}</div>
-  <small>Applies to complete flow vectors only. Windows snapshots use device baselines.</small>
+  <small>Flow model {result.installed?'installed':'unavailable'} · Windows uses its own local model. These scores apply to benchmark flows only.</small>
+  {result.selected&&<><p>{result.selected.length} selected features · {result.independent_anomalies} alerts from Isolation Forest alone · Brier score {result.brier.toFixed(3)}</p>
+  <details><summary>Rare classes · below 1% of training rows</summary>{Object.entries(result.rare).map(([label,v])=><p key={label}>{label} · {v.alerts} alerts / {v.test} cases · {v.correct_alerts} correctly named alerts</p>)}</details>
+  <p>Selected fields · {result.selected.join(', ')}</p></>}
   <details><summary>Feature importance and classification</summary>
   {Object.entries(result.importance).sort((a,b)=>b[1]-a[1]).map(([k,v])=><p key={k}>{k} · {v.toFixed(4)} change in macro F1</p>)}
   {Object.entries(result.known).filter(([,v])=>v.support).map(([k,v])=><p key={k}>{k} · F1 {v['f1-score'].toFixed(3)} · {v.support} samples</p>)}</details>
@@ -150,11 +157,12 @@ function Alerts({data}){
   const [enabled,set]=useState(false),[msg,notify]=useState('')
   useEffect(()=>{
     const current=new Map(data.incidents.map(i=>[i.id,i.score]))
-    const fresh=data.incidents.find(i=>i.status==='open'&&last.current&&(!last.current.has(i.id)||i.score>last.current.get(i.id)))
+    const fresh=data.incidents.filter(i=>i.status==='open'&&last.current&&(!last.current.has(i.id)||i.score>last.current.get(i.id)))
     last.current=current
-    if(fresh){
-      notify(fresh.title+' · Risk '+fresh.score)
-      if(enabled&&Notification.permission==='granted')new Notification('Sentinel · New incident',{body:fresh.title,tag:fresh.id})
+    if(fresh.length){
+      const summary=fresh.length===1?fresh[0].title+' · Risk '+fresh[0].score:fresh.length+' new or escalated incidents'
+      notify(summary)
+      if(enabled&&Notification.permission==='granted')try{new Notification('Sentinel',{body:summary,tag:fresh[0].id})}catch{set(false)}
     }
   },[data,enabled])
   return <>{msg&&<button className="notice" onClick={()=>notify('')}>{msg}<X/></button>}

@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 import httpx
 import psutil
+from collections import Counter
 
 ROOT = Path(__file__).resolve().parent
 env = dict(line.split("=",1) for line in (ROOT/".env").read_text().splitlines() if "=" in line)
@@ -66,17 +67,32 @@ def main():
     old=set(psutil.pids())
     net=psutil.net_io_counters()
     previous=time.monotonic()
+    sockets={}
     while True:
         try:
             security=logs("Security",{4625:"login_failed",4728:"privilege_change",4732:"privilege_change"})
             defender=logs("Microsoft-Windows-Windows Defender/Operational",{1116:"defender_alert"})
             pids=set(psutil.pids())
             current=psutil.net_io_counters()
-            peers=[c.raddr for c in psutil.net_connections("tcp") if c.raddr and c.status=="ESTABLISHED"]
+            live=[c for c in psutil.net_connections("tcp") if c.raddr and c.status=="ESTABLISHED"]
+            peers=[c.raddr for c in live]
             tick=time.monotonic()
+            current_sockets={(c.pid,c.laddr,c.raddr):sockets.get((c.pid,c.laddr,c.raddr),tick) for c in live}
+            born=len(current_sockets.keys()-sockets.keys()) if sockets else 0
+            brief=sum(tick-sockets[k]<45 for k in sockets.keys()-current_sockets.keys())
+            owners=Counter(c.pid for c in live if c.pid)
+            top=[]
+            for pid,count in owners.most_common(5):
+                try:
+                    name=psutil.Process(pid).name()[:64]
+                except psutil.Error:
+                    name="Unavailable"
+                top.append(dict(process=name,connections=count))
+            sockets=current_sockets
             emit("snapshot","host","Windows processes",processes=len(pids),started=len(pids-old),
                  security_log=security,defender_log=defender)
             emit("flow","network","Established TCP connections",protocol="TCP",duration=round(tick-previous,2),
+                 new_connections=born,short_lived=brief,owners=len(owners),top_processes=top,
                  connections=len(peers),destinations=len({r.ip for r in peers}),ports=len({r.port for r in peers}),
                  sent=max(0,current.bytes_sent-net.bytes_sent),received=max(0,current.bytes_recv-net.bytes_recv))
             old,net,previous=pids,current,tick

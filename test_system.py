@@ -45,6 +45,14 @@ def test_lifecycle():
         assert incidents[-1]["actor"] == "kai"
         paths = ["/api/incidents/"+i["id"] for i in incidents]
         assert client.get(paths[0]).json()["events"]
+        while step():
+            pass
+        stream=dashboard()["stream"]
+        request=next(e for e in stream if (e["context"] or {}).get("request_id"))
+        trace=client.get("/api/session",params={"key":request["session"]}).json()
+        assert {e["context"]["layer"] for e in trace}=={"application","api","network","host"}
+        assert len({e["context"]["request_id"] for e in trace if e["context"]["request_id"]})==1
+        assert any(e["context"]["process_id"]>0 for e in trace)
         def act(i, action):
             return client.post(paths[i], json=dict(action=action, note="Test reason")).status_code
         assert act(0, "malicious") == 403
@@ -108,4 +116,29 @@ def test_host_baseline_and_weak_context():
     assert detect(baseline,None)[1]==0
     _,risk,evidence=detect(baseline+[sample(20,120)],None)
     assert risk>=65 and evidence["deviations"]["connections"]["median"]==24
+
+def test_adaptive_pattern_and_identity_boundaries():
+    from types import SimpleNamespace
+    from detector import detect
+    from worker import identity
+    from unittest.mock import patch
+    history=[SimpleNamespace(ts=min(i,6)*3+max(0,i-6)*.2,source="gateway",kind="access",
+        authorized=True,target="resource/"+str(i),size=0,id=str(i),ip="192.0.2.1",sensitive=False,
+        context=dict(layer="api",status=429 if i<3 else 200,object_id=str(i),session_id="A"))
+        for i in range(12)]
+    assert identity(history[0])!=identity(SimpleNamespace(context=dict(device="A")))
+    with patch("detector.anomaly",return_value=0):
+        assert "Adaptive automation pattern" in detect(history,None)[2]["signals"]
+        for item in history:
+            item.context["status"]=200
+        assert "Adaptive automation pattern" not in detect(history,None)[2]["signals"]
+
+def test_device_isolation_forest():
+    from detector import device_model
+    rows=[dict(connections=40+i%10,ports=4+i%3,destinations=15+i%4,sent=1500+i*25,received=900+i*8)
+          for i in range(60)]
+    spike=dict(rows[-1],connections=200,destinations=200,ports=60,sent=300000000,received=4000000)
+    score,limit,fields=device_model(rows,spike)
+    normal,_,_=device_model(rows,rows[22])
+    assert score>normal and normal<=limit and len(fields)==5
 

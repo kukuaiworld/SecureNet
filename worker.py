@@ -4,6 +4,15 @@ from sqlalchemy import select, delete, update, and_, or_
 from db import engine, jobs, cases, events, active, lock, log, heartbeat
 from detector import detect, load
 
+def identity(row):
+    ctx=row.context or {}
+    for field in ("session_id","token_fingerprint","request_id","device"):
+        if field=="request_id" and ctx.get("device"):
+            continue
+        if ctx.get(field):
+            return field+":"+ctx[field]
+    return "client:"+ctx["client"] if ctx.get("client") else ""
+
 def process(c, event_id):
     event = c.execute(select(events).where(events.c.id == event_id)).one()
     lock(c, f"stream:{event.source}:{event.actor}")
@@ -14,34 +23,44 @@ def process(c, event_id):
         events.c.ts.between(event.ts-3600, event.ts+3600),
         or_(events.c.id == event_id, events.c.score.is_not(None))
     ).order_by(events.c.ts, events.c.external)).all()
-    def identity(row):
-        ctx=row.context or {}
-        return ctx.get("session_id") or ctx.get("token_fingerprint") or ctx.get("device") or ""
     for index, row in enumerate(rows):
         if row.ts < event.ts:
             continue
         related = [e for e in rows[:index+1] if identity(e)==identity(row) and e.ts>=row.ts-3600]
+        boundary=next((e for e in reversed(related[:-1]) if e.kind=="logout"),None)
+        if boundary:
+            related=[e for e in related if (e.ts,e.external)>(boundary.ts,boundary.external)]
         window = [e for e in related if e.ts >= row.ts-900]
         features, score, evidence = detect(window, model, related)
         session = f"{row.source}:{row.actor}:{int(row.ts//900)}"
         if identity(row):
             import hashlib
-            tag=hashlib.sha256(identity(row).encode()).hexdigest()[:16]
+            # Keep established identifiers stable for existing sessions.
+            value=identity(row).split(":",1)[1]
+            if identity(row).startswith(("client:","request_id:")) or row.source=="gateway":
+                value=identity(row)
+            tag=hashlib.sha256(value.encode()).hexdigest()[:16]
             session=f"{row.source}:{row.actor}:{tag}"
             if not (row.context.get("session_id") or row.context.get("token_fingerprint")):
                 session+=f":{int(row.ts//900)}"
+        if boundary:
+            session+=":"+boundary.id
         values = dict(features=features, score=score, version=registry.id, session=session)
         c.execute(update(events).where(events.c.id == row.id).values(**values))
         if score < 65:
             continue
         signals = evidence["signals"]
-        evidence["event_ids"] = [e.id for e in window]
+        evidence["event_ids"] = [e.id for e in (related if "Gradual object enumeration" in signals else window)]
+        evidence["link_basis"]=identity(row).partition(":")[0] or "actor and time"
         values.update(actor=row.actor, source=row.source, evidence=evidence, ts=row.ts,
                       title=max(signals, key=signals.get) if signals else "Unusual session behavior")
         case = c.execute(select(cases).where(cases.c.session == session).with_for_update()).first()
         if not case:
-            c.execute(cases.insert().values(**values, status="open"))
+            result=c.execute(cases.insert().values(**values, status="open"))
+            log(c,"worker","alert",result.inserted_primary_key[0],f"{score} · {values['title']}")
         elif case.status in ("open", "flagged") and case.score <= score:
+            if case.score<score or case.title!=values["title"]:
+                log(c,"worker","escalation",case.id,f"{score} · {values['title']}")
             c.execute(update(cases).where(cases.c.id == case.id).values(**values))
 
 last_ping = 0

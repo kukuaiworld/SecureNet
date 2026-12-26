@@ -55,6 +55,27 @@ def train(c, rows, initial=False):
 def flow_bundle():
     return joblib.load("flow.joblib")
 
+DEVICE_FIELDS=("connections","ports","destinations","sent","received","new_connections","owners","short_lived")
+
+@lru_cache(maxsize=16)
+def device_fit(samples):
+    # First portion learns this device. Later observations estimate the upper tail.
+    import numpy as np
+    cut=int(.7*len(samples))
+    forest=IsolationForest(n_estimators=48,random_state=17).fit(samples[:cut])
+    calibration=-forest.score_samples(samples[cut:])
+    return forest,float(np.quantile(calibration,.98))
+
+def device_model(past,ctx):
+    # Older samples lack socket lifecycle counters. Missing is not zero.
+    fields=tuple(k for k in DEVICE_FIELDS if k in ctx and all(k in v for v in past[-160:]))
+    def vector(v):
+        return tuple(v[k] for k in fields)
+    samples=tuple(vector(v) for v in past[-160:])
+    forest,limit=device_fit(samples)
+    score=float(-forest.score_samples([vector(ctx)])[0])
+    return score,max(.5,limit),fields
+
 def detect(history, model, related=None):
     last = history[-1]
     recent = [e for e in history if last.ts - e.ts <= 300]
@@ -66,8 +87,11 @@ def detect(history, model, related=None):
     related=related or history
     ctx=last.context or {}
     contexts=[e.context or {} for e in history]
+    if last.source=="console":
+        history=[e for e in history if (e.context or {}).get("layer") not in ("host","network")]
+        features["events"]=len(history)
     gaps=[b.ts-a.ts for a,b in zip(history,history[1:])]
-    duration=last.ts-history[0].ts
+    duration=last.ts-history[0].ts if history else 0
     ids={v["object_id"] for v in contexts if v.get("object_id")}
     features.update(duration=round(duration,2),per_minute=round(len(history)*60/max(60,duration),2),
         gap_std=round(pstdev(gaps),3) if gaps else 0,objects=len(ids),
@@ -81,25 +105,42 @@ def detect(history, model, related=None):
     deviations={}
     classification={}
     if ctx.get("flow_features") and Path("flow.joblib").is_file():
-        rf,iso,threshold,fields=flow_bundle()
-        vector_in=[[ctx["flow_features"][k] for k in fields]]
-        probabilities=rf.predict_proba(vector_in)[0]
-        predicted=str(rf.classes_[probabilities.argmax()])
-        confidence=float(probabilities.max())
-        novel=float(-iso.score_samples(vector_in)[0])
-        combined=max(1-float(probabilities[list(rf.classes_).index("Normal")]),novel)
-        category=predicted if confidence>=.60 else "Uncertain"
-        classification=dict(category=category,vote=round(confidence,3),anomaly=round(novel,3))
-        features["flow_score"]=round(combined,4)
-        if combined>threshold:
-            signals["Flow · "+(category if category not in ("Normal","Uncertain") else "anomalous")]=90
+        from benchmark import predict
+        bundle=flow_bundle()
+        rf,_,_,fields,rf_cut,iso_cut=bundle
+        prob,known,novel,confidence,_=predict(bundle,[[ctx["flow_features"][k] for k in fields]])
+        label=str(rf.classes_[prob[0].argmax()]) if prob.max()>=.60 else "Uncertain"
+        classification=dict(category=label,vote=round(float(prob.max()),3),
+            calibrated_attack_probability=round(float(confidence[0]),3),anomaly=round(float(novel[0]),3),
+            anomaly_threshold=round(iso_cut,3),rf_threshold=round(rf_cut,3))
+        features["flow_score"]=round(float(known[0]),4)
+        if known[0]>rf_cut:
+            signals["Flow · "+label]=90
+        if novel[0]>iso_cut:
+            signals["Unusual flow profile"]=76
     if last.kind=="defender_alert":
         signals["Windows Defender detection"]=98
     if last.kind=="privilege_change" and last.source=="windows":
         signals["Windows group membership changed"]=80
-    if last.kind in ("snapshot","flow"):
+    if last.kind in ("snapshot","flow") and not ctx.get("flow_features"):
         past=[e.context for e in related[:-1] if e.kind==last.kind and e.context]
         features["baseline_samples"]=len(past)
+        if last.source=="windows" and last.kind=="flow" and len(past)>=40:
+            value,limit,columns=device_model(past,ctx)
+            features.update(device_anomaly=round(value,4),device_limit=round(limit,4),
+                            device_fields=len(columns))
+            if value>limit:
+                deviations["device_model"]=dict(score=round(value,4),threshold=round(limit,4))
+                def deviation(field):
+                    values=[v[field] for v in past[-160:]]
+                    centre=median(values)
+                    mad=median(abs(x-centre) for x in values)
+                    return abs(ctx[field]-centre)/max(1,mad,centre*.05),centre
+                for field in sorted(columns,key=lambda k:deviation(k)[0],reverse=True)[:3]:
+                    distance,centre=deviation(field)
+                    if distance:
+                        deviations["context "+field]=dict(observed=ctx[field],median=centre)
+                signals["Unusual device flow profile"]=72
         for field,floor in (("connections",40),("destinations",25),("ports",15),("started",25),("sent",50000000)):
             value=ctx.get(field,0)
             features[field]=value
@@ -122,6 +163,19 @@ def detect(history, model, related=None):
         signals["Unusual port diversity"]=75
     if last.kind=="login_failed" and last.source=="windows" and failures>=5:
         signals["Repeated host authentication failures"]=85
+    # Rate changes alone are insufficient. Require repeated denied requests,
+    # route switching and rapid exploration of distinct objects.
+    actions=[e for e in recent if (e.context or {}).get("layer") in ("api","application")]
+    if len(actions)>=12:
+        pace=[b.ts-a.ts for a,b in zip(actions,actions[1:])]
+        denied=sum(not e.authorized or (e.context or {}).get("status") in (403,429) for e in actions)
+        transitions=sum(a.target!=b.target for a,b in zip(actions,actions[1:]))
+        middle=len(pace)//2
+        first,second=median(pace[:middle]),median(pace[middle:])
+        if denied>=3 and transitions>=6 and len(ids)>=6 and max(first,second)>3*max(.01,min(first,second)):
+            signals["Adaptive automation pattern"]=86
+            deviations["automation"]=dict(denials=denied,transitions=transitions,
+                initial_gap=round(first,3),later_gap=round(second,3))
     stage=0
     objects=set()
     for e in history:
