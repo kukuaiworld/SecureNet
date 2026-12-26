@@ -1,0 +1,213 @@
+import React,{useState,useEffect} from 'react'
+import {createRoot} from 'react-dom/client'
+import {ShieldCheck,Eye,EyeOff,ArrowRight,LockKeyhole,Radio,Inbox,Boxes,ScrollText,LogOut,ChevronRight,Search,X,RefreshCw,Flag,Activity,Layers,TriangleAlert} from 'lucide-react'
+import './style.css'
+
+const time=t=>new Date(t*1000).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'})
+async function api(path,body){
+  const response=await fetch('/api/'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+  if(response.status===401 && path!=='login')return null
+  const data=await response.json()
+  if(!response.ok)throw Error(typeof data.detail==='string'?data.detail:'Check the form and try again')
+  return data
+}
+function Brand(){
+  return <strong className="brand"><svg width="32" height="34" viewBox="0 0 32 34" aria-hidden="true"><path fill="currentColor" d="M16 0 30 7v7L16 7 2 14V7Zm-1 11 15 7v7L15 18 2 24v-7Z"/><path fill="currentColor" d="m6 26 9-4 11 5-10 7Z"/></svg>Sentinel</strong>
+}
+
+function Landscape(){
+  // Draw a fixed wireframe surface, independent of monitoring data.
+  const lines=Array.from({length:82},(_,i)=>{
+    const z=i/81
+    const point=x=> {
+      const hill=(center,width)=>Math.exp(-(((x-center)/width)**2))
+      const y=465+z*355-245*hill(510-450*z,175)-190*hill(20+770*z,150)+30*Math.sin(x/115+z*7)
+      return x+','+y.toFixed(1)
+    }
+    return 'M'+Array.from({length:101},(_,j)=>point(j*8-40)).join(' L')
+  })
+  return <div className="landscape" aria-hidden="true">
+    <svg viewBox="0 0 720 850" preserveAspectRatio="xMidYMid slice">
+      <defs>
+        <linearGradient id="ink" x2="0" y2="1"><stop stopColor="#101f39"/><stop offset="1" stopColor="#193f75"/></linearGradient>
+        <linearGradient id="edge"><stop stopColor="#5078b8"/><stop offset=".45" stopColor="#a7cfff"/><stop offset="1" stopColor="#437fda"/></linearGradient>
+        <pattern id="grid" width="44" height="44" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#8fb1db" opacity=".34"/></pattern>
+      </defs>
+      <rect width="720" height="850" fill="url(#ink)"/><rect width="720" height="850" fill="url(#grid)"/>
+      {lines.map((line,i)=><path key={i} d={line+' V950 H-40 Z'} fill="url(#ink)" stroke="url(#edge)" strokeWidth=".9" strokeOpacity={.85-i*.006}/>)}
+    </svg>
+  </div>
+}
+
+function Login({run,busy}){
+  const [show,toggle]=useState(false)
+  return <main className="login">
+    <div className="access"><Brand/>
+      <form onSubmit={e=>{e.preventDefault();run('login',Object.fromEntries(new FormData(e.target)))}}>
+        <h1>Sign in</h1><p>Access your security operations workspace.</p>
+        <label htmlFor="role">Account role</label>
+        <select id="role" name="role" autoComplete="username">
+          <option value="viewer">Viewer</option><option value="analyst">Analyst</option><option value="admin">Administrator</option>
+        </select>
+        <label htmlFor="password">Password</label>
+        <div className="password"><input id="password" name="password" autoComplete="current-password" required type={show?'text':'password'}/>
+          <button className="quiet" type="button" aria-label={show?'Hide password':'Show password'} onClick={()=>toggle(!show)}>{show?<EyeOff/>:<Eye/>}</button>
+        </div>
+        <button type="submit" disabled={busy}>{busy?'Signing in…':'Sign in'}<ArrowRight/></button>
+      </form>
+      <footer><LockKeyhole/> Authorized users only</footer>
+    </div><Landscape/>
+  </main>
+}
+function History({list}){
+  return <div className="history">{list.map(a=><article key={a.id}><small>{time(a.ts)} · {a.who}</small><b>{a.action} · {a.target.slice(0,8)}</b>{a.note}</article>)}</div>
+}
+function Drawer({row,close,run,role}){
+  const [detail,set]=useState(null)
+  useEffect(()=>{let mounted=true;api('incidents/'+row.id).then(x=>mounted&&set(x)).catch(e=>set({error:e.message}));return()=>{mounted=false}},[row.id,row.ts,row.status,row.score])
+  return <div className="shade" onClick={close}><aside onClick={e=>e.stopPropagation()}>
+    <button className="quiet right" onClick={close} aria-label="Close"><X/></button><small>INCIDENT / {row.id.slice(0,8)}</small>
+    <h2>{row.title}</h2><p>{row.actor} · {row.source} · Risk {row.score}/100</p>
+    <p>{row.score>=90?'High':row.score>=75?'Elevated':'Moderate'} severity · Correlation {row.evidence.confidence||'actor + time'} · {row.evidence.layers?.join(' + ')}</p>
+    {Object.entries(row.evidence.deviations||{}).map(([k,v])=><article key={k}><b>{k}</b>{Object.entries(v).map(([field,value])=>field+' '+value).join(' · ')}</article>)}
+    <h3>Evidence</h3>{Object.entries(row.evidence.signals).map(([k,v])=><div className="line" key={k}>{k}<b>{v}</b></div>)}
+    {row.source!=='windows'&&<div className="line">Isolation Forest · {row.version.slice(0,8)}<b>{row.evidence.anomaly}</b></div>}
+    <p>{Object.entries(row.features).map(([k,v])=>v+' '+k).join(' · ')}</p>
+    <h3>Event timeline</h3>{detail?.error||(!detail?'Loading…':detail.events.map(e=><article key={e.id}><small>{time(e.ts)} · {e.ip}</small><b>{e.context?.layer} · {e.kind.replaceAll('_',' ')} {e.id===row.evidence.trigger?' · Trigger':''}</b>{e.target} {!e.authorized?' · out of scope':''} {e.sensitive?' · sensitive':''} {e.size?e.size+' bytes':''}</article>))}
+    {detail?.history?.length>0&&<><h3>Review history</h3><History list={detail.history}/></>}
+    {!['benign','malicious'].includes(row.status)&&<form onSubmit={e=>{
+      e.preventDefault();const {action,note}=Object.fromEntries(new FormData(e.target))
+      const flag=['suspicious','looks legitimate'].includes(action)
+      run('incidents/'+row.id,flag?{action:'flagged',opinion:action,note}:{action,note},close)
+    }}><h3>Review</h3>{role==='viewer'&&row.status==='flagged'?<p>Awaiting analyst review</p>:<>
+    <select name="action" aria-label="Decision">{row.status!=='flagged'&&<><option value="suspicious">Flag · Suspicious</option><option value="looks legitimate">Flag · Looks legitimate</option></>}
+    {role!=='viewer'&&['malicious','benign','inconclusive'].map(v=><option key={v} value={v}>Verify · {v}</option>)}</select>
+    <textarea required minLength={3} maxLength={500} name="note" placeholder="Explain your decision"/><small>Confirmed malicious and benign decisions are final.</small><button>Save review</button></>}</form>}
+  </aside></div>
+}
+function Pulse({data,hours,range,go}){
+  const [hover,point]=useState(null)
+  const {counts,clock:end,incidents}=data
+  const at=i=>new Date((end-(24-i)*data.hours*150)*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',hour12:false})
+  const total=counts.reduce((a,b)=>a+b,0)
+  const peak=Math.max(...counts,1)
+  const groups=[['High',90,101],['Elevated',75,90],['Moderate',65,75]].map(([label,min,max])=>[label,incidents.filter(i=>i.score>=min&&i.score<max).length])
+  let angle=0
+  const stops=groups.map(([,n],i)=>{const start=angle;angle+=360*n/(incidents.length||1);return ['#bb4546','#d48a2a','#6884a6'][i]+' '+start+'deg '+angle+'deg'})
+  return <div className="charts"><section><div className="line"><h2>Event activity</h2><div className="switch">{[1,6,24].map(h=><button key={h} aria-pressed={h===hours} onClick={()=>range(h)}>{h}h</button>)}</div></div>
+  <small>{hover===null?total+' events in the last '+data.hours+'h':at(hover)+' – '+at(hover+1)+' · '+counts[hover]+' events'}</small>
+  <div className="bars">{counts.map((n,i)=><button key={i} aria-label={at(i)+' · '+n+' events'} onFocus={()=>point(i)} onBlur={()=>point(null)} onMouseEnter={()=>point(i)} onMouseLeave={()=>point(null)} onClick={()=>go('Events', 'all', [end-(24-i)*data.hours*150,end-(23-i)*data.hours*150])}><i style={{height:n?100*n/peak+'%':2,opacity:n?1:.3}}/></button>)}</div>
+  <div className="line">{[0,6,12,18,24].map(i=><small key={i}>{at(i)}</small>)}</div></section>
+  <section><h2>Incident risk</h2><small>Latest {incidents.length} incidents</small><div className="split"><div className="ring" style={{background:incidents.length?'conic-gradient('+stops.join(',')+')':'#253346'}}><b>{incidents.length}</b></div><div>{groups.map(([k,n])=><button key={k} onClick={()=>go('Incidents',k)}>{k}<b>{n}</b></button>)}</div></div></section></div>
+}
+function Monitoring({data}){
+  const host=data.sensors.find(e=>e.kind==='snapshot')
+  const flow=data.sensors.find(e=>e.kind==='flow')
+  const live=host && data.clock-host.ts<55
+  const ctx=host?.context
+  const net=flow?.context
+  const samples=data.sensors.find(e=>e.kind==='flow' && e.features)?.features.baseline_samples??0
+  return <><section><h2>Windows collector</h2>
+    <p className={live?'live':'down'}>{live?'Collecting locally':host?'No recent sample':'Waiting for first sample'} {host&&' · '+time(host.ts)}</p>
+    {host&&<p>Device {ctx.device} · Security log {ctx.security_log?'connected':'unavailable'} · Defender log {ctx.defender_log?'connected':'unavailable'}</p>}
+    {net&&<div className="metrics">{[['Processes',ctx?.processes],['New processes',ctx?.started],['TCP connections',net.connections],['Destinations',net.destinations],['Remote ports',net.ports],['Sent (KB)',Math.round(net.sent/1024)],['Received (KB)',Math.round(net.received/1024)]].map(([k,v])=><div key={k}><small>{k}</small><strong>{v}</strong></div>)}</div>}
+    {net&&<small>Transfer across all interfaces in {net.duration}s. TCP counts are snapshots.</small>}
+    {net&&<p>{samples<20?'Learning baseline · '+samples+' of 20 samples':'Device baseline active · '+samples+' prior samples'} · Rolling hour</p>}
+  </section><section><h2>Network history</h2>
+  <div className="scroll"><table><thead><tr>{['Time','TCP','Destinations','Ports','Bytes sent','Bytes received'].map(k=><th key={k}>{k}</th>)}</tr></thead>
+  <tbody>{data.sensors.filter(e=>e.kind==='flow').map(e=><tr key={e.ts}><td>{time(e.ts)}</td>{['connections','destinations','ports','sent','received'].map(k=><td key={k}>{e.context[k].toLocaleString()}</td>)}</tr>)}</tbody></table></div></section></>
+}
+
+function Sessions({data}){
+  const [key,choose]=useState(''),[items,show]=useState([])
+  useEffect(()=>{
+    if(!key)return
+    let ok=true
+    api('session?key='+encodeURIComponent(key)).then(a=>{if(ok)show(a||[])}).catch(()=>{if(ok)show(null)})
+    return ()=>{ok=false}
+  },[key,data.sessions.find(i=>i.session===key)?.count])
+  return <section><h2>Recent sessions</h2>{data.sessions.map(s=><div key={s.session}>
+    <button className="sessionRow" aria-expanded={key===s.session} onClick={()=>{show([]);choose(key===s.session?'':s.session)}}>
+      <ChevronRight/>{s.session}<small>{time(s.end)} · {s.count} events · Peak risk {s.risk}</small>
+    </button>{key===s.session&&(items?items.map(e=><article key={e.id}><small>{time(e.ts)} · {e.context?.layer||e.source} · {e.ip}</small><b>{e.kind.replaceAll('_',' ')} · {e.target}</b>{e.context?.method} {e.context?.status||''} {e.context?.destination} · Risk {e.score}</article>):'Unable to load session')}
+  </div>)}</section>
+}
+function Benchmark(){
+  const [result,set]=useState()
+  useEffect(()=>{api('benchmark').then(set).catch(()=>set({}))},[])
+  if(!result?.test)return null
+  return <section><h2>UNSW-NB15 · Offline flow evaluation</h2>
+  <p>{result.test.toLocaleString()} test flows · Excluded family {result.excluded} ({result.unseen_count} flows)</p>
+  <div className="metrics">{['precision','recall','f1','average_precision','false_positive_rate','unseen_recall'].map(k=><div key={k}><small>{k.replaceAll('_',' ')}</small><strong>{(100*result[k]).toFixed(1)}%</strong></div>)}</div>
+  <small>Applies to complete flow vectors only. Windows snapshots use device baselines.</small>
+  <details><summary>Feature importance and classification</summary>
+  {Object.entries(result.importance).sort((a,b)=>b[1]-a[1]).map(([k,v])=><p key={k}>{k} · {v.toFixed(4)} change in macro F1</p>)}
+  {Object.entries(result.known).filter(([,v])=>v.support).map(([k,v])=><p key={k}>{k} · F1 {v['f1-score'].toFixed(3)} · {v.support} samples</p>)}</details>
+  </section>
+}
+function Alerts({data}){
+  const last=React.useRef(null)
+  const [enabled,set]=useState(false),[msg,notify]=useState('')
+  useEffect(()=>{
+    const current=new Map(data.incidents.map(i=>[i.id,i.score]))
+    const fresh=data.incidents.find(i=>i.status==='open'&&last.current&&(!last.current.has(i.id)||i.score>last.current.get(i.id)))
+    last.current=current
+    if(fresh){
+      notify(fresh.title+' · Risk '+fresh.score)
+      if(enabled&&Notification.permission==='granted')new Notification('Sentinel · New incident',{body:fresh.title,tag:fresh.id})
+    }
+  },[data,enabled])
+  return <>{msg&&<button className="notice" onClick={()=>notify('')}>{msg}<X/></button>}
+  {'Notification' in window&&<button className="quiet" onClick={async()=>{
+    if(enabled)return set(false)
+    if(await Notification.requestPermission()==='granted')set(true)
+    else notify('Notifications blocked by browser')
+  }}>{enabled?'Mute desktop alerts':'Enable desktop alerts'}</button>}</>
+}
+function App(){
+  const [hours,range]=useState(6),[period,limit]=useState(null),[offline,lost]=useState(false),[sort,order]=useState(false),[notice,say]=useState('')
+  const ticket=React.useRef(0)
+  function go(name,s='all',p=null){tab(name);filter(s);search('');limit(p);open(null);if(s!=='all')requestAnimationFrame(()=>document.getElementById('results')?.scrollIntoView({block:'start'}))}
+  useEffect(()=>{const key=e=>{if(e.key==='Escape')open(null)};window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key)},[])
+  useEffect(()=>{const timer=setTimeout(()=>say(''),3500);return()=>clearTimeout(timer)},[notice])
+  const [data,set]=useState(),[page,tab]=useState('Incidents'),[query,search]=useState(''),[status,filter]=useState('all'),[id,open]=useState(),[error,warn]=useState(''),[busy,wait]=useState(false)
+  async function refresh(){
+    const seq=++ticket.current
+    try{const result=await api('dashboard?hours='+hours);if(seq===ticket.current){set(result);lost(false);if(!result)go('Incidents')}}
+    catch(e){if(seq===ticket.current)lost(true)}
+  }
+  async function run(path,body={},done){
+    if(busy)return
+    wait(true);warn('')
+    try{await api(path,body);done?.();say(path==='replay'?'Demo events queued':path.startsWith('incidents/')?'Review saved':'');await refresh()}catch(e){warn(e.message)}finally{wait(false)}
+  }
+  useEffect(()=>{const tick=()=>refresh().catch(e=>warn(e.message));tick();const timer=setInterval(tick,2500);return()=>clearInterval(timer)},[hours])
+  const alert=error?<button className="error" onClick={()=>warn('')}>{error}<X/></button>:offline?<button className="error" onClick={refresh}>Connection lost · Retry</button>:notice?<div className="notice">{notice}</div>:null
+  if(!data)return <>{alert}{data===null?<Login run={run} busy={busy}/>:<main>Connecting…</main>}</>
+  const {incidents,role,models}=data
+  const flagged=incidents.filter(i=>i.status==='flagged')
+  const row=incidents.find(i=>i.id===id)
+  const admin=role==='admin'
+  const visible=(page==='Review queue'?flagged:incidents).filter(i=>(status==='all'||i.status===status||({High:i.score>=90,Elevated:i.score>=75&&i.score<90,Moderate:i.score<75})[status])&&[i.title,i.actor,i.source,i.id,...Object.keys(i.evidence.signals)].join(' ').toLowerCase().includes(query.toLowerCase()))
+  if(sort)visible.sort((a,b)=>b.score-a.score)
+  const online=!offline&&data.worker&&data.clock-data.worker<16
+  const menu=[['Incidents',Radio],['Events',Activity],['Monitoring',Layers],['Sessions',ShieldCheck],['Review queue',Inbox],['Models',Boxes],...(role==='viewer'?[]:[['Audit',ScrollText]])]
+  return <>{alert}<header><Brand/><nav>{menu.map(([name,Icon])=><button key={name} className={page===name?'selected':''} onClick={()=>{go(name)}}><Icon/>{name}</button>)}</nav>
+    <button className="quiet" title="Sign out" onClick={()=>run('logout',{},()=>{tab('Incidents');open(null)})}>{role}<LogOut/></button></header>
+    <main aria-busy={busy}><div className="line"><div><h1>{page==='Incidents'?'Security overview':page}</h1><div className="health"><small className={online?"live":"down"}>{offline?"Disconnected":online?"Worker online":"No heartbeat"}</small><small>{data.database==='postgresql'?'PostgreSQL':'SQLite'}</small><small>{data.pending} pending · {data.failed} failed</small></div></div>
+    <Alerts data={data}/>{admin&&data.demo&&page==='Incidents'&&<button onClick={()=>run('replay')}><RefreshCw/>Replay demo</button>}
+    {admin&&page==='Models'&&<button onClick={()=>run('train')}>Train candidate</button>}</div>
+    {page==='Monitoring'?<Monitoring data={data}/>:page==='Sessions'?<Sessions data={data}/>:page==='Events'?<section><div className="line"><h2>Recent events</h2><input placeholder="Filter events" value={query} onChange={e=>search(e.target.value)}/></div>{period&&<button onClick={()=>limit(null)}>{time(period[0])} – {time(period[1])} <X/></button>}<p>Showing matches from the latest 100 events</p>{data.stream.filter(e=>(!period||e.ts>=period[0]&&e.ts<=period[1])&&Object.values(e).join(' ').toLowerCase().includes(query.toLowerCase())).map(e=><article key={e.id}><div className="line"><b>{e.actor} · {e.kind.replaceAll('_',' ')}</b><small>{time(e.ts)}</small></div>{e.source} · {e.context?.layer} · {e.ip} · {e.target} · Risk {e.score??'pending'}</article>)}</section>:page==='Audit'?<section><History list={data.audit}/></section>:page==='Models'?<>
+      <Benchmark/><p>{data.labels} confirmed labels · The newest 25% are held out for anomaly evaluation. Review false positives and misses before approval.</p>
+      {models.map(m=><section key={m.id}><div className="line"><h2>{m.id.slice(0,8)} · {m.state}</h2>{admin&&m.state!=='active'&&<button onClick={()=>run('models/'+m.id+'/'+(m.state==='candidate'?'approve':'rollback'))}>{m.state==='candidate'?'Approve & activate':'Roll back'}</button>}</div>
+      <small>{time(m.ts)}</small><p>{Object.entries(m.metrics).map(([k,v])=>k.replaceAll('_',' ')+': '+v).join(' · ')}</p></section>)}</>:<>
+      {page==='Incidents'&&<><div className="stats">{[[Activity,'Events received',data.events],[Layers,'Open',incidents.filter(i=>i.status==='open').length],[TriangleAlert,'High risk (90+)',incidents.filter(i=>i.score>=90).length],[Flag,'Flagged',flagged.length]].map(([Icon,label,n],i)=><button onClick={()=>go(["Events","Incidents","Incidents","Review queue"][i],["all","open","High","all"][i])} key={label}><Icon/>{label}<strong>{n.toLocaleString()}</strong></button>)}</div><Pulse {...{data,hours,range,go}}/></>}
+      <section className="list" id="results"><div className="line"><h2>{page==='Incidents'?'Incidents':'Flagged incidents'}</h2><label className="search"><Search/><input type="search" placeholder="Search actor, signal or ID" value={query} onChange={e=>search(e.target.value)}/></label>
+      {page==='Incidents'&&<select aria-label="Status" value={status} onChange={e=>filter(e.target.value)}>{['all','High','Elevated','Moderate','open','flagged','malicious','benign','inconclusive'].map(s=><option key={s} value={s}>{s==='all'?'All incidents':s}</option>)}</select>}</div>
+      <div className="scroll"><table><thead><tr>{['Risk','Detection','Actor','Status','Event time',''].map(k=><th key={k}>{k==='Risk'?<button className="quiet" onClick={()=>order(!sort)}>Risk {sort?'↓':'↕'}</button>:k}</th>)}</tr></thead><tbody>
+      {visible.map(i=><tr key={i.id} onClick={()=>open(i.id)}><td><b className={i.score>=90?'risk hot':i.score>=75?'risk':'risk mild'}>{i.score}</b></td><td><button className="quiet">{i.title}</button><small>{i.source} / {i.id.slice(0,8)}</small></td><td>{i.actor}</td><td><span className={i.status}>{i.status}</span></td><td>{time(i.ts)}</td><td><ChevronRight/></td></tr>)}</tbody></table></div>
+      <p>{visible.length?visible.length+' results from the latest 500 incidents':'No matching incidents'}</p></section></>}
+    </main>{row&&<Drawer row={row} close={()=>open(null)} role={role} run={run}/>}</>
+}
+createRoot(document.getElementById('root')).render(<App/>)
+

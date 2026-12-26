@@ -1,0 +1,14 @@
+{
+  "scripts": {
+    "build": "esbuild web/app.jsx --bundle --minify --outfile=dist/app.js && node -e \"require('fs').copyFileSync('web/index.html','dist/index.html')\""
+  },
+  "dependencies": {
+    "esbuild": "0.28.2",
+    "lucide-react": "1.96.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "jsdom": "^26.1.0"
+  }
+}

@@ -1,0 +1,177 @@
+import hashlib
+import io
+import os
+import random
+from functools import lru_cache
+from pathlib import Path
+
+import joblib
+from sklearn.ensemble import IsolationForest
+from db import models, uid
+
+ROOT = Path(os.getenv("MODEL_DIR", "models"))
+KEYS = ("events", "failures", "addresses", "megabytes", "privileges")
+
+def vector(features):
+    return [features[k] for k in KEYS]
+
+def anomaly(model, features):
+    raw = -model.score_samples([vector(features)])[0]
+    return max(0, min(100, round((raw - .42) * 300)))
+
+@lru_cache(maxsize=4)
+def load(version, digest):
+    data = (ROOT / (version + ".joblib")).read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise RuntimeError("Artifact integrity check failed")
+    return joblib.load(io.BytesIO(data))
+
+def train(c, rows, initial=False):
+    rng = random.Random(17)
+    baseline = [[rng.randint(1, 12), rng.choice([0, 0, 0, 1, 2]), rng.choice([1, 1, 2]),
+                 rng.randint(0, 20), rng.choice([0, 0, 0, 1])] for _ in range(300)]
+    split = int(len(rows) * .75)
+    benign = [vector(r.features) for r in rows[:split] if r.verdict == "benign"]
+    if not initial and not benign:
+        raise ValueError("Need a confirmed benign case in the earliest 75% of labels")
+    model = IsolationForest(n_estimators=96, random_state=42).fit(baseline + benign)
+    counts = dict(tp=0, tn=0, fp=0, fn=0)
+    for r in rows[split:]:
+        predicted = anomaly(model, r.features) >= 70
+        actual = r.verdict == "malicious"
+        counts[("t" if predicted == actual else "f") + ("p" if predicted else "n")] += 1
+    metrics = dict(counts, confirmed_training=len(benign), synthetic_training=len(baseline),
+                   holdout=len(rows)-split)
+    ROOT.mkdir(exist_ok=True, parents=True)
+    version = uid()
+    path = ROOT / (version + ".joblib")
+    joblib.dump(model, path, compress=3)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    c.execute(models.insert().values(id=version, state="active" if initial else "candidate",
+                                     digest=digest, metrics=metrics))
+    return version
+
+@lru_cache(maxsize=1)
+def flow_bundle():
+    return joblib.load("flow.joblib")
+
+def detect(history, model, related=None):
+    last = history[-1]
+    recent = [e for e in history if last.ts - e.ts <= 300]
+    failures = sum(e.kind == "login_failed" for e in recent)
+    features = dict(events=len(history), failures=failures, addresses=len({e.ip for e in history}),
+                    megabytes=round(sum(e.size for e in history)/1e6, 2),
+                    privileges=sum(e.kind == "privilege_change" for e in history))
+    from statistics import median, pstdev
+    related=related or history
+    ctx=last.context or {}
+    contexts=[e.context or {} for e in history]
+    gaps=[b.ts-a.ts for a,b in zip(history,history[1:])]
+    duration=last.ts-history[0].ts
+    ids={v["object_id"] for v in contexts if v.get("object_id")}
+    features.update(duration=round(duration,2),per_minute=round(len(history)*60/max(60,duration),2),
+        gap_std=round(pstdev(gaps),3) if gaps else 0,objects=len(ids),
+        endpoints=len({e.target for e in history if e.target}),
+        denials=sum(v.get("status") in (401,403) for v in contexts),
+        devices=len({v["device"] for v in contexts if v.get("device")}),
+        protocols=len({v["protocol"] for v in contexts if v.get("protocol")}),
+        ports=max([len({v["port"] for v in contexts if v.get("port")})]+[v.get("ports",0) for v in contexts]),
+        destinations=max([len({v["destination"] for v in contexts if v.get("destination")})]+[v.get("destinations",0) for v in contexts]))
+    signals = {}
+    deviations={}
+    classification={}
+    if ctx.get("flow_features") and Path("flow.joblib").is_file():
+        rf,iso,threshold,fields=flow_bundle()
+        vector_in=[[ctx["flow_features"][k] for k in fields]]
+        probabilities=rf.predict_proba(vector_in)[0]
+        predicted=str(rf.classes_[probabilities.argmax()])
+        confidence=float(probabilities.max())
+        novel=float(-iso.score_samples(vector_in)[0])
+        combined=max(1-float(probabilities[list(rf.classes_).index("Normal")]),novel)
+        category=predicted if confidence>=.60 else "Uncertain"
+        classification=dict(category=category,vote=round(confidence,3),anomaly=round(novel,3))
+        features["flow_score"]=round(combined,4)
+        if combined>threshold:
+            signals["Flow · "+(category if category not in ("Normal","Uncertain") else "anomalous")]=90
+    if last.kind=="defender_alert":
+        signals["Windows Defender detection"]=98
+    if last.kind=="privilege_change" and last.source=="windows":
+        signals["Windows group membership changed"]=80
+    if last.kind in ("snapshot","flow"):
+        past=[e.context for e in related[:-1] if e.kind==last.kind and e.context]
+        features["baseline_samples"]=len(past)
+        for field,floor in (("connections",40),("destinations",25),("ports",15),("started",25),("sent",50000000)):
+            value=ctx.get(field,0)
+            features[field]=value
+            if len(past)>=20:
+                values=[v.get(field,0) for v in past]
+                centre=median(values)
+                limit=centre+max(floor,8*median(abs(x-centre) for x in values))
+                if value>limit:
+                    deviations[field]=dict(observed=value,median=centre,threshold=limit)
+                    signals["Above device baseline · "+field]=75
+    if features["denials"]>=5:
+        signals["Repeated authorization denials"]=80
+    if len(ids)>=10:
+        signals["Rapid object enumeration"]=83
+    if len(history)>=30 and duration<60 and features["gap_std"]<.25:
+        signals["Regular automated request burst"]=78
+    if len({(e.context or {}).get("object_id") for e in related if (e.context or {}).get("object_id")})>=20 and len(ids)<10:
+        signals["Gradual object enumeration"]=76
+    if last.kind=="flow" and ctx.get("port") and features["ports"]>=20:
+        signals["Unusual port diversity"]=75
+    if last.kind=="login_failed" and last.source=="windows" and failures>=5:
+        signals["Repeated host authentication failures"]=85
+    stage=0
+    objects=set()
+    for e in history:
+        v=e.context or {}
+        if e.kind=="logout":
+            stage=0
+        elif e.kind=="login_success":
+            stage=1
+            origin=v.get("device")
+            objects.clear()
+        elif stage==1 and (e.kind=="token_change" or (origin and v.get("device") and v["device"]!=origin)):
+            stage=2
+        elif stage==2 and v.get("object_id"):
+            objects.add(v["object_id"])
+            if len(objects)>=5:
+                stage=3
+        elif stage==3 and (e.kind=="privilege_change" or e.sensitive):
+            stage=4
+        elif stage==4 and e.kind=="download" and e.size>=1000000:
+            signals["Login → context change → object burst → privileged access → transfer"]=99
+    if not last.authorized:
+        signals["Out-of-scope object access"] = 95
+    if last.sensitive:
+        signals["Sensitive action"] = 70
+    if failures >= 5:
+        signals["Repeated login failures"] = 75
+    if features["addresses"] >= 4:
+        signals["Rapid address changes"] = 65
+    if features["megabytes"] >= 100:
+        signals["Large data transfer"] = 70
+    # Walk in event-time order. Each sequence requires a distinct later event.
+    failed, signed_in, elevated = 0, False, False
+    for event in history:
+        if event.kind=="logout":
+            failed,signed_in,elevated=0,False,False
+        if event.kind == "login_failed" and last.ts-event.ts <= 300:
+            failed += 1
+        elif event.kind == "login_success":
+            signed_in = True
+            if failed >= 3 and last.ts-event.ts <= 300:
+                signals["Failed attempts followed by access"] = 90
+        elif event.kind == "privilege_change" and signed_in:
+            elevated = True
+        elif event.kind == "download" and elevated:
+            signals["Access → elevation → download"] = 95
+    ml = 0 if last.source=="windows" or last.kind in ("snapshot","flow") else anomaly(model, features)
+    if classification:
+        deviations["flow"]=classification
+    if ml >= 70:
+        signals["Unusual session behavior"] = ml
+    score = min(100, max(signals.values(), default=ml) + 5 * max(0, len(signals)-1))
+    return features, score, {"deviations":deviations, "layers":sorted({v.get("layer","application") for v in contexts}), "confidence":"strong" if ctx.get("session_id") or ctx.get("token_fingerprint") else "device" if ctx.get("device") else "actor + time", "signals": signals, "anomaly": ml, "trigger": last.id}
+

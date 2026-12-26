@@ -1,0 +1,55 @@
+x-service: &service
+  build: .
+  restart: unless-stopped
+  volumes:
+    - artifacts:/app/models
+  environment: &database
+    DATABASE_URL: postgresql+psycopg://ids:${DB_PASSWORD:?run node setup.mjs}@db/ids
+services:
+  frontend:
+    build:
+      context: .
+      target: frontend
+    ports: ["127.0.0.1:8080:80"]
+    depends_on:
+      api:
+        condition: service_healthy
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ids
+      POSTGRES_USER: ids
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "ids"]
+      interval: 3s
+      retries: 30
+  api:
+    <<: *service
+    environment:
+      <<: *database
+      SOURCE_KEY: ${SOURCE_KEY:?missing source key}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?missing password}
+      ANALYST_PASSWORD: ${ANALYST_PASSWORD:?missing password}
+      VIEWER_PASSWORD: ${VIEWER_PASSWORD:?missing password}
+      DEMO: ${DEMO:-0}
+    ports: ["127.0.0.1:${API_PORT:-8000}:8000"]
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      retries: 30
+  worker:
+    <<: *service
+    command: python worker.py
+    depends_on:
+      api:
+        condition: service_healthy
+volumes:
+  artifacts:
+  data:
+

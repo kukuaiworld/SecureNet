@@ -1,0 +1,91 @@
+"""Local-only Windows collector. No packet payloads, command lines or credentials."""
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import time
+import uuid
+from pathlib import Path
+import httpx
+import psutil
+
+ROOT = Path(__file__).resolve().parent
+env = dict(line.split("=",1) for line in (ROOT/".env").read_text().splitlines() if "=" in line)
+device = hashlib.sha256(os.environ["COMPUTERNAME"].encode()).hexdigest()[:12]
+store = sqlite3.connect(ROOT/"agent.db")
+store.execute("create table if not exists queue(id text primary key, payload text)")
+store.execute("create table if not exists checkpoints(channel text primary key, record integer)")
+client = httpx.Client(base_url="http://127.0.0.1:8080",headers={"X-Source-Key":env["SOURCE_KEY"]},trust_env=False,timeout=4)
+
+def emit(kind, layer, title, external=None, stamp=None, **fields):
+    body = dict(kind=kind, actor="host."+device, ip="127.0.0.1", target=title,
+                ts=stamp or time.time(), external=external or uuid.uuid4().hex,
+                context=dict(device=device, client="sentinel-windows", layer=layer, **fields))
+    store.execute("insert or ignore into queue values (?,?)",(body["external"],json.dumps(body)))
+
+def logs(channel, codes):
+    last = store.execute("select record from checkpoints where channel=?",(channel,)).fetchone()
+    script = """
+    $ErrorActionPreference='Stop'
+    $channel='CHANNEL'
+    $end=(Get-WinEvent -LogName $channel -MaxEvents 1).RecordId
+    $start=STARTID
+    if ($start -gt $end) { $start=0 }
+    $query='*[System[(CODES) and EventRecordID > '+$start+' and EventRecordID <= '+$end+']]'
+    $items=@()
+    try {
+      $items=@(Get-WinEvent -LogName $channel -FilterXPath $query -Oldest -MaxEvents 100 |
+        ForEach-Object { @{id=$_.Id; record=$_.RecordId; stamp=([DateTimeOffset]$_.TimeCreated).ToUnixTimeMilliseconds()} })
+    } catch { if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw } }
+    if ($items.Count -eq 100) { $end=$items[-1].record }
+    @{items=$items; high=$end} | ConvertTo-Json -Compress -Depth 4
+    """.replace("CHANNEL",channel).replace("STARTID",str(last[0]) if last else "$end").replace("CODES"," or ".join("EventID="+str(n) for n in codes))
+    try:
+        result=json.loads(subprocess.check_output(["powershell.exe","-NoProfile","-NonInteractive","-Command",script],
+            stderr=subprocess.DEVNULL,timeout=10,creationflags=subprocess.CREATE_NO_WINDOW))
+    except (subprocess.SubprocessError,ValueError):
+        return False
+    for row in result["items"]:
+        emit(codes[row["id"]],"host","Windows event "+str(row["id"]),
+             f'{device}-{row["id"]}-{row["record"]}-{row["stamp"]}',row["stamp"]/1000)
+    store.execute("insert or replace into checkpoints values (?,?)",(channel,result["high"]))
+    return True
+
+def flush():
+    for key,payload in store.execute("select id,payload from queue order by rowid limit 200").fetchall():
+        response=client.post("/api/events",json=json.loads(payload))
+        response.raise_for_status()
+        store.execute("delete from queue where id=?",(key,))
+        store.commit()
+
+def main():
+    import msvcrt
+    guard=open(ROOT/"agent.lock","a+b")
+    msvcrt.locking(guard.fileno(),msvcrt.LK_NBLCK,1)
+    old=set(psutil.pids())
+    net=psutil.net_io_counters()
+    previous=time.monotonic()
+    while True:
+        try:
+            security=logs("Security",{4625:"login_failed",4728:"privilege_change",4732:"privilege_change"})
+            defender=logs("Microsoft-Windows-Windows Defender/Operational",{1116:"defender_alert"})
+            pids=set(psutil.pids())
+            current=psutil.net_io_counters()
+            peers=[c.raddr for c in psutil.net_connections("tcp") if c.raddr and c.status=="ESTABLISHED"]
+            tick=time.monotonic()
+            emit("snapshot","host","Windows processes",processes=len(pids),started=len(pids-old),
+                 security_log=security,defender_log=defender)
+            emit("flow","network","Established TCP connections",protocol="TCP",duration=round(tick-previous,2),
+                 connections=len(peers),destinations=len({r.ip for r in peers}),ports=len({r.port for r in peers}),
+                 sent=max(0,current.bytes_sent-net.bytes_sent),received=max(0,current.bytes_recv-net.bytes_recv))
+            old,net,previous=pids,current,tick
+            store.commit()
+            flush()
+            print("Sample delivered",len(peers),"TCP connections",security,defender,flush=True)
+        except (OSError,httpx.HTTPError,sqlite3.Error) as exc:
+            print(type(exc).__name__,flush=True)
+        time.sleep(15)
+
+if __name__=="__main__":
+    main()

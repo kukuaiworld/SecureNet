@@ -1,0 +1,78 @@
+import logging
+import time
+from sqlalchemy import select, delete, update, and_, or_
+from db import engine, jobs, cases, events, active, lock, log, heartbeat
+from detector import detect, load
+
+def process(c, event_id):
+    event = c.execute(select(events).where(events.c.id == event_id)).one()
+    lock(c, f"stream:{event.source}:{event.actor}")
+    registry = active(c)
+    model = load(registry.id, registry.digest)
+    rows = c.execute(select(events).where(
+        events.c.actor == event.actor, events.c.source == event.source,
+        events.c.ts.between(event.ts-3600, event.ts+3600),
+        or_(events.c.id == event_id, events.c.score.is_not(None))
+    ).order_by(events.c.ts, events.c.external)).all()
+    def identity(row):
+        ctx=row.context or {}
+        return ctx.get("session_id") or ctx.get("token_fingerprint") or ctx.get("device") or ""
+    for index, row in enumerate(rows):
+        if row.ts < event.ts:
+            continue
+        related = [e for e in rows[:index+1] if identity(e)==identity(row) and e.ts>=row.ts-3600]
+        window = [e for e in related if e.ts >= row.ts-900]
+        features, score, evidence = detect(window, model, related)
+        session = f"{row.source}:{row.actor}:{int(row.ts//900)}"
+        if identity(row):
+            import hashlib
+            tag=hashlib.sha256(identity(row).encode()).hexdigest()[:16]
+            session=f"{row.source}:{row.actor}:{tag}"
+            if not (row.context.get("session_id") or row.context.get("token_fingerprint")):
+                session+=f":{int(row.ts//900)}"
+        values = dict(features=features, score=score, version=registry.id, session=session)
+        c.execute(update(events).where(events.c.id == row.id).values(**values))
+        if score < 65:
+            continue
+        signals = evidence["signals"]
+        evidence["event_ids"] = [e.id for e in window]
+        values.update(actor=row.actor, source=row.source, evidence=evidence, ts=row.ts,
+                      title=max(signals, key=signals.get) if signals else "Unusual session behavior")
+        case = c.execute(select(cases).where(cases.c.session == session).with_for_update()).first()
+        if not case:
+            c.execute(cases.insert().values(**values, status="open"))
+        elif case.status in ("open", "flagged") and case.score <= score:
+            c.execute(update(cases).where(cases.c.id == case.id).values(**values))
+
+last_ping = 0
+
+def step():
+    global last_ping
+    if time.monotonic() - last_ping >= 5 or not last_ping:
+        with engine.begin() as c:
+            lock(c, "heartbeat")
+            if not c.execute(update(heartbeat).values(ts=time.time())).rowcount:
+                c.execute(heartbeat.insert().values(id="worker", ts=time.time()))
+        last_ping = time.monotonic()
+    with engine.begin() as c:
+        job = c.execute(select(jobs).where(jobs.c.attempts < 5).order_by(
+            jobs.c.created).limit(1).with_for_update(skip_locked=True)).first()
+        if not job:
+            return False
+        try:
+            with c.begin_nested():
+                process(c, job.event)
+                c.execute(delete(jobs).where(jobs.c.id == job.id))
+        except Exception as exc:
+            logging.exception("Failed job %s", job.id)
+            c.execute(update(jobs).where(jobs.c.id == job.id).values(
+                attempts=job.attempts+1, error=type(exc).__name__))
+            if job.attempts == 4:
+                log(c, "worker", "failed", job.event, type(exc).__name__)
+        return True
+
+if __name__ == "__main__":
+    while True:
+        if not step():
+            time.sleep(.5)
+

@@ -1,0 +1,40 @@
+"""Synthetic metadata test only. Sends no requests to any third-party application."""
+import time
+import uuid
+from pathlib import Path
+import httpx
+
+def verify():
+    env=dict(line.split("=",1) for line in Path(".env").read_text().splitlines() if "=" in line)
+    with httpx.Client(base_url="http://127.0.0.1:8080/api/",trust_env=False) as c:
+        c.post("login",json=dict(role="viewer",password=env["VIEWER_PASSWORD"])).raise_for_status()
+        try:
+            assert c.get("dashboard").json()["demo"]
+            tag=uuid.uuid4().hex[:10]
+            base=time.time()-15
+            started=time.monotonic()
+            ids=[]
+            for i,kind in enumerate(["login_success","token_change"]+["access"]*5+["privilege_change","download"]):
+                layer={"login_success":"application","privilege_change":"host","download":"network"}.get(kind,"api")
+                body=dict(actor="fixture."+tag,ip="192.0.2.24",external=tag+str(i),
+                          ts=base+i,kind=kind,size=2000000 if kind=="download" else 0,
+                          target="Synthetic sequence test",
+                          context=dict(session_id=tag,layer=layer,client="test-fixture",
+                                       object_id=str(i) if kind=="access" else ""))
+                ids.append(c.post("events",json=body,headers={"X-Source-Key":env["SOURCE_KEY"]}).raise_for_status().json()["id"])
+            while time.monotonic()-started<30:
+                rows=c.get("dashboard").raise_for_status().json()["incidents"]
+                hit=next((x for x in rows if x["actor"]=="fixture."+tag and x["evidence"]["trigger"]==ids[-1]),None)
+                if hit:
+                    assert hit["evidence"]["event_ids"]==ids
+                    assert len(hit["evidence"]["layers"])==4
+                    assert "object burst" in hit["title"]
+                    print(hit["actor"],hit["title"],hit["score"],round(time.monotonic()-started,2),"seconds")
+                    return
+                time.sleep(.25)
+            raise RuntimeError("No matching sequence in 30s")
+        finally:
+            c.post("logout")
+
+if __name__=="__main__":
+    verify()

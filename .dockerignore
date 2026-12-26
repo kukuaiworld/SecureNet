@@ -1,0 +1,9 @@
+*
+!requirements.txt
+!nginx.conf
+!*.py
+!package*.json
+!web/
+!web/**
+!flow.joblib
+!benchmark.json

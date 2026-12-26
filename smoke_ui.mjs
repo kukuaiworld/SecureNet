@@ -1,0 +1,73 @@
+import {JSDOM} from 'jsdom'
+import {readFileSync} from 'node:fs'
+import {setTimeout as delay} from 'node:timers/promises'
+import assert from 'node:assert/strict'
+
+const url='http://127.0.0.1:8080/'
+const {window:w}=new JSDOM(readFileSync('dist/index.html','utf8'),{url,runScripts:'outside-only'})
+const get=selector=>w.document.querySelector(selector)
+async function until(check){
+  for(let i=0;i<100;i++){
+    if(check())return
+    await delay(50)
+  }
+  throw Error('Timeout waiting for '+check)
+}
+let cookie=''
+w.requestAnimationFrame=fn=>w.setTimeout(fn,0)
+w.Element.prototype.scrollIntoView=()=>{}
+w.fetch=async(path,options)=>{
+  const response=await fetch(new URL(path,url),{...options,redirect:'error',
+    headers:{...options.headers,cookie}})
+  if(response.headers.has('set-cookie'))cookie=response.headers.get('set-cookie').split(';')[0]
+  return response
+}
+try{
+  w.eval(readFileSync('dist/app.js','utf8'))
+  await until(()=>get('input[type=password]'))
+  get('input[type=password]').value=readFileSync('.env','utf8').match(/^VIEWER_PASSWORD=(.+)$/m)[1].trim()
+  get('.password button').click()
+  await until(()=>get('#password').type==='text')
+  get('.password button').click()
+  await until(()=>get('#password').type==='password')
+  get('form button[type=submit]').click()
+  await until(()=>get('.bars button'))
+  assert.match(get('.live').textContent,/Worker online/)
+  get('.switch button').click()
+  await until(()=>get('.charts small').textContent.includes('last 1h'))
+  get('.bars button:last-child').click()
+  await until(()=>get('h1').textContent==='Events')
+  get('nav button').click()
+  await until(()=>get('.split button'))
+  get('.split button').click()
+  await until(()=>get('select').value==='High')
+  assert.ok(get('tbody tr'))
+  for(const risk of w.document.querySelectorAll('.risk'))assert.ok(Number(risk.textContent)>=90)
+  const search=get('.search input')
+  const setQuery=Object.getOwnPropertyDescriptor(w.HTMLInputElement.prototype,'value').set
+  for(const query of ['no-match@invalid.invalid','']){
+    setQuery.call(search,query)
+    search.dispatchEvent(new w.Event('input',{bubbles:true}))
+    await until(()=>Boolean(get('tbody tr'))===!query)
+  }
+  get('tbody button').click()
+  await until(()=>get('aside article'))
+  get('aside .right').click()
+  const page=name=>Array.from(w.document.querySelectorAll('nav button')).find(b=>b.textContent===name).click()
+  page('Monitoring')
+  await until(()=>get('h1').textContent==='Monitoring')
+  assert.match(w.document.body.textContent,/Windows collector/)
+  page('Sessions')
+  await until(()=>get('.sessionRow'))
+  get('.sessionRow').click()
+  await until(()=>get('article'))
+  page('Models')
+  await until(()=>get('details'))
+  assert.match(w.document.body.textContent,/UNSW-NB15/)
+  get('header > button').click()
+  await until(()=>get('input[type=password]'))
+  console.log('Passed viewer login, activity window, event drill-down, risk filter, evidence and logout')
+}finally{
+  if(cookie)await w.fetch('/api/logout',{method:'POST'})
+  w.close()
+}

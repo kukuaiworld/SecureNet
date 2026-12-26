@@ -1,0 +1,16 @@
+.env
+.python/
+.venv/
+*.db-*
+python.zip
+node_modules/
+dist/
+__pycache__/
+.pytest_cache/
+models/
+*.db
+.docker-local/
+agent.lock
+agent*.log
+UNSW_NB15_*-set.csv
+flow.joblib

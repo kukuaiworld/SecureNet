@@ -1,0 +1,317 @@
+import hashlib
+import os
+import secrets
+from contextlib import asynccontextmanager
+from typing import Literal
+from datetime import datetime, timezone
+from fastapi import FastAPI, Depends, HTTPException, Header, Response, Cookie
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, AwareDatetime, Field, IPvAnyAddress, ConfigDict
+from pwdlib import PasswordHash
+from sqlalchemy import select, func, update, delete, inspect, text
+from sqlalchemy.exc import IntegrityError
+from db import (meta, engine, events, jobs, cases, audit, labels, models, users,
+                tokens, lock, now, uid, log, active)
+from detector import train, load
+from db import heartbeat
+
+passwords = PasswordHash.recommended()
+demo = os.getenv("DEMO") == "1"
+source_key = os.environ["SOURCE_KEY"]
+if len(source_key) < 24:
+    raise RuntimeError("Source key too short")
+
+@asynccontextmanager
+async def lifespan(app):
+    with engine.begin() as c:
+        lock(c, "setup")
+        meta.create_all(c)
+        if 'context' not in {col['name'] for col in inspect(c).get_columns('events')}:
+            c.execute(text('ALTER TABLE events ADD COLUMN context JSON'))
+        for role in ["viewer", "analyst", "admin"]:
+            if not c.execute(select(users).where(users.c.id == role)).first():
+                password = os.environ[role.upper()+"_PASSWORD"]
+                if len(password) < 12:
+                    raise RuntimeError("Password too short")
+                c.execute(users.insert().values(id=role, password=passwords.hash(password)))
+        if not c.execute(select(models)).first():
+            train(c, [], initial=True)
+        if demo and not c.execute(select(events)).first():
+            replay(c)
+    yield
+
+app = FastAPI(lifespan=lifespan)
+
+class Login(BaseModel):
+    role: Literal["viewer", "analyst", "admin"]
+    password: str = Field(max_length=256)
+
+def digest(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+@app.get("/health")
+def health():
+    with engine.connect() as c:
+        active(c)
+    return {"ok": True}
+
+@app.post("/api/login")
+def login(data: Login, response: Response):
+    with engine.begin() as c:
+        account = c.execute(select(users).where(users.c.id == data.role)).one()
+        if not passwords.verify(data.password, account.password):
+            observe(c, data.role, "login_failed", "/login")
+            response.status_code = 401
+            return {"detail":"Invalid credentials"}
+        token = secrets.token_urlsafe(32)
+        c.execute(delete(tokens).where(tokens.c.expires <= now()))
+        c.execute(tokens.insert().values(id=digest(token), who=data.role, expires=now()+28800))
+        response.set_cookie("sid", token, httponly=True, samesite="strict", max_age=28800,
+                            secure=os.getenv("HTTPS") == "1")
+        log(c, data.role, "login", data.role)
+        observe(c, data.role, "login_success", "/login", token)
+    return {"role": data.role}
+
+def user(sid: str = Cookie("")):
+    with engine.connect() as c:
+        who = c.scalar(select(tokens.c.who).where(tokens.c.id == digest(sid), tokens.c.expires > now()))
+        if not who:
+            raise HTTPException(401, "Sign in required")
+        return who
+
+def admin(who=Depends(user)):
+    if who != "admin":
+        raise HTTPException(403, "Administrator required")
+    return who
+
+@app.post("/api/logout")
+def logout(response: Response, sid: str = Cookie("")):
+    with engine.begin() as c:
+        c.execute(delete(tokens).where(tokens.c.id == digest(sid)))
+    response.delete_cookie("sid")
+    return {"ok": True}
+
+class Context(BaseModel):
+    model_config = ConfigDict(extra="forbid",str_strip_whitespace=True)
+    layer: Literal["application","api","network","host"]="application"
+    session_id: str = Field(default="",max_length=96)
+    device: str = Field(default="",max_length=64)
+    client: str = Field(default="",max_length=64)
+    token_fingerprint: str = Field(default="",pattern="^([a-f0-9]{64})?$")
+    destination: str = Field(default="",max_length=128)
+    port: int = Field(default=0,ge=0,le=65535)
+    protocol: str = Field(default="",max_length=16)
+    method: str = Field(default="",max_length=12)
+    status: int = Field(default=0,ge=0,le=599)
+    object_id: str = Field(default="",max_length=96)
+    duration: float = Field(default=0,ge=0,le=86400)
+    connections: int = Field(default=0,ge=0,le=1000000)
+    destinations: int = Field(default=0,ge=0,le=1000000)
+    ports: int = Field(default=0,ge=0,le=65536)
+    processes: int = Field(default=0,ge=0,le=1000000)
+    started: int = Field(default=0,ge=0,le=1000000)
+    sent: int = Field(default=0,ge=0,le=10**15)
+    received: int = Field(default=0,ge=0,le=10**15)
+    security_log: bool = False
+    defender_log: bool = False
+    flow_features: dict[str,float] = Field(default_factory=dict,max_length=15)
+
+class Event(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    external: str = Field(min_length=1, max_length=100)
+    actor: str = Field(pattern=r"^[A-Za-z0-9_@.-]{1,100}$")
+    ts: AwareDatetime
+    kind: Literal["login_failed", "login_success", "privilege_change", "download", "access", "logout","snapshot","flow","defender_alert","token_change"]
+    context: Context = Field(default_factory=Context)
+    ip: IPvAnyAddress
+    size: int = Field(default=0, ge=0, le=2147483647)
+    target: str = Field(default="", max_length=180)
+    authorized: bool = True
+    sensitive: bool = False
+
+def enqueue(c, data, source):
+    if data.context.flow_features:
+        from benchmark import FIELDS
+        if (data.kind!="flow" or set(data.context.flow_features)!=set(FIELDS)
+                or any(not 0<=v<=1e25 for v in data.context.flow_features.values())):
+            raise HTTPException(422,"Expected a complete nonnegative UNSW flow vector")
+    if data.ts.timestamp() > now()+60:
+        raise HTTPException(422, "Time too far in future")
+    values = data.model_dump()
+    values.update(source=source, ts=data.ts.timestamp(), ip=str(data.ip), actor=data.actor.lower(),
+                  authorized=int(data.authorized), sensitive=int(data.sensitive))
+    key = uid()
+    try:
+        with c.begin_nested():
+            c.execute(events.insert().values(id=key, **values))
+            c.execute(jobs.insert().values(event=key))
+    except IntegrityError:
+        existing = c.execute(select(events).where(events.c.source == source,
+                                                   events.c.external == data.external)).first()
+        if not existing:
+            raise
+        if any(getattr(existing, k) != v for k, v in values.items()
+               if not (k=="context" and existing.context is None and v==Context().model_dump())):
+            raise HTTPException(409, "Event ID reused with different data")
+        return {"id": existing.id, "duplicate": True}
+    return {"id": key, "duplicate": False}
+
+@app.post("/api/events", status_code=202)
+def ingest(data: Event, x_source_key: str = Header("")):
+    if not secrets.compare_digest(x_source_key.encode(), source_key.encode()):
+        raise HTTPException(403, "Unknown source")
+    with engine.begin() as c:
+        return enqueue(c, data, "windows" if data.context.client=="sentinel-windows" else "gateway")
+
+def observe(c, actor, kind, path, sid=""):
+    enqueue(c,Event(external=uid(),actor=actor,ts=datetime.now(timezone.utc),kind=kind,
+        target=path,ip="127.0.0.1",context=Context(layer="application" if path=="/login" else "api",
+        client="sentinel",token_fingerprint=digest(sid) if sid else "",
+        method="GET" if path.startswith("/incidents") else "POST",
+        status=401 if kind=="login_failed" else 200)), "console")
+
+def replay(c):
+    names = ["mira", "kai", "dana", "noor", "jay", "ravi", "leah", "sam", "aria", "omar"]
+    prefix = uid()[:5]
+    start = now()-120
+    for i, name in enumerate(names):
+        kinds = [["login_success", "privilege_change", "download"], ["access"],
+                 ["login_failed"]*5+["login_success"], ["download"], ["access"]][i%5]
+        for j, kind in enumerate(kinds):
+            enqueue(c, Event(external=uid(), actor=name+"."+prefix, kind=kind,
+                    ip=f"192.0.2.{i+1}", ts=datetime.fromtimestamp(start-i*1780+j*10, timezone.utc),
+                    target="finance/export.csv" if kind in ("access","download") else "portal",
+                    authorized=i%5 != 1, sensitive=i%5 == 4,
+                    size=140000000 if i%5 == 3 else 0), "demo")
+
+@app.post("/api/replay")
+def replay_demo(who=Depends(admin)):
+    if not demo:
+        raise HTTPException(404)
+    with engine.begin() as c:
+        replay(c)
+        log(c, who, "replay", "demo")
+    return {"ok": True}
+
+def rows(c, query):
+    return [dict(r) for r in c.execute(query).mappings()]
+
+@app.get("/api/dashboard")
+def dashboard(who=Depends(user), hours: int = 6):
+    if hours not in (1, 6, 24):
+        raise HTTPException(422, "Choose 1, 6 or 24 hours")
+    with engine.connect() as c:
+        stamp = now()
+        width = hours * 150
+        start = stamp - 24 * width
+        bucket = func.floor((events.c.ts-start)/width)
+        counts = [0]*24
+        for i, n in c.execute(select(bucket, func.count()).where(
+                events.c.ts.between(start, stamp)).group_by(bucket)):
+            counts[min(23, int(i))] = n
+        return dict(role=who, demo=demo, clock=stamp, hours=hours, counts=counts,
+                    sensors=rows(c,select(events.c.ts,events.c.kind,events.c.context,events.c.features)
+                        .where(events.c.source=="windows",events.c.kind.in_(["flow","snapshot"]))
+                        .order_by(events.c.ts.desc()).limit(20)),
+                    sessions=rows(c,select(events.c.session,func.min(events.c.ts).label("start"),
+                        func.max(events.c.ts).label("end"),func.count().label("count"),
+                        func.max(events.c.score).label("risk")).where(events.c.session.is_not(None))
+                        .group_by(events.c.session).order_by(func.max(events.c.ts).desc()).limit(100)),
+                    worker=c.scalar(select(heartbeat.c.ts)), database=c.dialect.name,
+                    stream=rows(c, select(events.c.id, events.c.actor, events.c.kind, events.c.ts,
+                        events.c.score, events.c.source, events.c.target, events.c.ip, events.c.context,events.c.session)
+                        .order_by(events.c.ts.desc()).limit(100)),
+                    events=c.scalar(select(func.count()).select_from(events)),
+                    pending=c.scalar(select(func.count()).select_from(jobs).where(jobs.c.attempts < 5)),
+                    failed=c.scalar(select(func.count()).select_from(jobs).where(jobs.c.attempts >= 5)),
+                    incidents=rows(c, select(cases).order_by(cases.c.ts.desc()).limit(500)),
+                    models=rows(c, select(models).order_by(models.c.ts.desc())),
+                    labels=c.scalar(select(func.count()).select_from(labels)),
+                    audit=rows(c, select(audit).order_by(audit.c.ts.desc()).limit(100)) if who != "viewer" else [])
+
+def incident(c, key):
+    case = c.execute(select(cases).where(cases.c.id == key).with_for_update()).first()
+    if not case:
+        raise HTTPException(404, "Incident unavailable")
+    return case
+
+@app.get("/api/incidents/{key}")
+def details(key: str, who=Depends(user), sid: str=Cookie("")):
+    with engine.begin() as c:
+        case = incident(c, key)
+        observe(c,who,"access","/incidents/"+key,sid)
+        timeline = select(events).where(events.c.id.in_(case.evidence["event_ids"])).order_by(events.c.ts, events.c.external)
+        return dict(events=rows(c, timeline), history=rows(c, select(audit).where(
+            audit.c.target == key).order_by(audit.c.ts)))
+
+@app.get("/api/session")
+def session_detail(key: str, who=Depends(user)):
+    with engine.connect() as c:
+        return rows(c,select(events).where(events.c.session==key)
+                    .order_by(events.c.ts.desc(),events.c.external.desc()).limit(500))[::-1]
+
+@app.get("/api/benchmark")
+def benchmark_report(who=Depends(user)):
+    import json
+    from pathlib import Path
+    path=Path("benchmark.json")
+    return json.loads(path.read_text()) if path.exists() else {}
+
+class Review(BaseModel):
+    opinion: Literal["suspicious", "looks legitimate"] = "suspicious"
+    action: Literal["flagged", "malicious", "benign", "inconclusive"]
+    note: str = Field(min_length=3, max_length=500)
+
+@app.post("/api/incidents/{key}")
+def review(key: str, data: Review, who=Depends(user)):
+    if who == "viewer" and data.action != "flagged":
+        raise HTTPException(403, "Analyst required")
+    if len(data.note.strip()) < 3:
+        raise HTTPException(422, "Provide a reason")
+    with engine.begin() as c:
+        case = incident(c, key)
+        if case.status in ("malicious", "benign") or case.status == data.action:
+            raise HTTPException(409, "Already reviewed")
+        if data.action=="flagged":
+            lock(c,"report:"+who)
+            if c.scalar(select(func.count()).select_from(audit).where(audit.c.who==who,
+                    audit.c.action=="flagged",audit.c.ts>now()-60)) >= 10:
+                raise HTTPException(429,"Please wait before submitting more reports")
+        c.execute(update(cases).where(cases.c.id == key).values(status=data.action))
+        log(c, who, data.action, key, (data.opinion+" • " if data.action=="flagged" else "")+data.note.strip())
+        if data.action in ("malicious", "benign"):
+            c.execute(labels.insert().values(incident=key, verdict=data.action, features=case.features))
+    return {"ok": True}
+
+@app.post("/api/train")
+def candidate(who=Depends(admin)):
+    with engine.begin() as c:
+        lock(c, "registry")
+        samples = c.execute(select(labels).order_by(labels.c.ts)).all()
+        if len(samples) < 4:
+            raise HTTPException(409, "Confirm at least four incidents first")
+        try:
+            key = train(c, samples)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc))
+        log(c, who, "trained", key)
+    return {"id": key}
+
+@app.post("/api/models/{key}/{action}")
+def promote(key: str, action: Literal["approve", "rollback"], who=Depends(admin)):
+    with engine.begin() as c:
+        lock(c, "registry")
+        required = "candidate" if action == "approve" else "retired"
+        model = c.execute(select(models).where(models.c.id == key, models.c.state == required)).first()
+        if not model:
+            raise HTTPException(409, "Invalid transition")
+        load.cache_clear()
+        load(model.id, model.digest)
+        old = active(c)
+        c.execute(update(models).where(models.c.id == old.id).values(state="retired"))
+        c.execute(update(models).where(models.c.id == key).values(state="active"))
+        log(c, who, action, key, "Previous "+old.id)
+    return {"ok": True}
+
+app.mount("/", StaticFiles(directory="dist", html=True, check_dir=False))
+
