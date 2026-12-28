@@ -1,4 +1,7 @@
 {
+  "allowScripts": {
+    "esbuild@0.28.2": true
+  },
   "scripts": {
     "build": "esbuild web/app.jsx --bundle --minify --outfile=dist/app.js && node -e \"require('fs').copyFileSync('web/index.html','dist/index.html')\""
   },
