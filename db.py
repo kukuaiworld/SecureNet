@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import uuid
 from sqlalchemy import (create_engine, MetaData, Table, Column as C, String, Float,
@@ -13,6 +14,10 @@ def database_url(raw):
     url = make_url(raw)
     if not hosted:
         return url
+    # Upgrade Neon's pooled URL before passing it to psycopg.
+    if url.query.get("sslmode") == "require" and re.fullmatch(
+            r"ep-[a-z0-9-]+-pooler(?:\.[a-z0-9-]+)+\.neon\.tech", url.host or ""):
+        url = url.update_query_dict({"sslmode": "verify-full"})
     if (url.drivername not in ("postgres", "postgresql", "postgresql+psycopg")
             or not url.host or url.query.get("sslmode") != "verify-full"
             or set(url.query) - {"sslmode", "channel_binding"}):
