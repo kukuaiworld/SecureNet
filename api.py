@@ -67,7 +67,7 @@ if hosted:
         response = await call_next(request)
         response.headers["Cache-Control"] = "private, no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Content-Security-Policy"] = "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
+        response.headers["Content-Security-Policy"] = "default-src 'self'; connect-src 'self' http://127.0.0.1:18761; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
         return response
 
 class Login(BaseModel):
@@ -206,6 +206,22 @@ def ingest(data: Event, x_source_key: str = Header("")):
         raise HTTPException(403, "Unknown source")
     with engine.begin() as c:
         return enqueue(c, data, "windows" if data.context.client=="sentinel-windows" else "gateway")
+
+@app.post("/api/windows", status_code=202)
+def windows(batch: list[Event], who=Depends(admin)):
+    layers = {"snapshot":"host","flow":"network","login_failed":"host",
+              "privilege_change":"host","defender_alert":"host"}
+    if not 1 <= len(batch) <= 20:
+        raise HTTPException(422,"Invalid batch size")
+    with engine.begin() as c:
+        for item in batch:
+            ctx = item.context
+            if (ctx.client != "sentinel-windows" or not ctx.device or
+                    item.actor != "host."+ctx.device or layers.get(item.kind) != ctx.layer
+                    or ctx.flow_features):
+                raise HTTPException(422,"Expected Windows telemetry")
+            enqueue(c,item,"windows")
+    return {"accepted":len(batch)}
 
 def observe(c, actor, kind, path, sid=""):
     enqueue(c,Event(external=uid(),actor=actor,ts=datetime.now(timezone.utc),kind=kind,

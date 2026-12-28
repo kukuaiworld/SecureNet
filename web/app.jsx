@@ -100,6 +100,40 @@ function Pulse({data,hours,range,go}){
   <div className="line">{[0,6,12,18,24].map(i=><small key={i}>{at(i)}</small>)}</div></section>
   <section><h2>Incident risk</h2><small>Latest {incidents.length} incidents</small><div className="split"><div className="ring" style={{background:incidents.length?'conic-gradient('+stops.join(',')+')':'#253346'}}><b>{incidents.length}</b></div><div>{groups.map(([k,n])=><button key={k} onClick={()=>go('Incidents',k)}>{k}<b>{n}</b></button>)}</div></div></section></div>
 }
+function WindowsLink({visible}){
+  const [active,start]=useState(false)
+  const [message,status]=useState('')
+  useEffect(()=>{
+    if(!active)return
+    const control=new AbortController()
+    let ack='',timer
+    async function poll(){
+      try{
+        const response=await fetch('http://127.0.0.1:18761/samples',{
+          headers:{'X-Sentinel':'1','X-Ack':ack},signal:control.signal,
+          credentials:'omit',redirect:'error',cache:'no-store'})
+        if(!response.ok)throw Error()
+        const batch=await response.json()
+        ack=''
+        if(batch.length && !control.signal.aborted){
+          const result=await api('windows',batch)
+          if(result?.accepted!==batch.length)throw Error()
+          ack=batch.map(item=>item.external).join(',')
+          status('Last upload · '+new Date().toLocaleTimeString())
+        }
+      }catch{
+        if(!control.signal.aborted)status('Upload interrupted. Check collector, browser permission and admin session.')
+      }
+      if(!control.signal.aborted)timer=setTimeout(poll,5000)
+    }
+    poll()
+    return ()=>{control.abort();clearTimeout(timer)}
+  },[active])
+  if(!visible && !active)return null
+  return <section className="line"><div><b>Windows monitoring</b>
+    <p>{active?message:'Run start-cloud-monitor.cmd on this PC. Share Windows event types, process names and network counts while this tab stays open.'}</p></div>
+    <button onClick={()=>{status('Connecting…');start(!active)}}>{active?'Stop sharing':'Connect this PC'}</button></section>
+}
 function Monitoring({data}){
   const host=data.sensors.find(e=>e.kind==='snapshot')
   const flow=data.sensors.find(e=>e.kind==='flow')
@@ -205,6 +239,7 @@ function App(){
     <main aria-busy={busy}><div className="line"><div><h1>{page==='Incidents'?'Security overview':page}</h1><div className="health"><small className={online?"live":"down"}>{offline?"Disconnected":online?"Worker online":"No heartbeat"}</small><small>{data.database==='postgresql'?'PostgreSQL':'SQLite'}</small><small>{data.pending} pending · {data.failed} failed</small></div></div>
     <Alerts data={data}/>{admin&&data.demo&&page==='Incidents'&&<button onClick={()=>run('replay')}><RefreshCw/>Replay demo</button>}
     {admin&&page==='Models'&&<button onClick={()=>run('train')}>Train candidate</button>}</div>
+    {admin&&location.origin==='https://secure-net-blond.vercel.app'&&<WindowsLink visible={page==='Monitoring'}/>}
     {page==='Monitoring'?<Monitoring data={data}/>:page==='Sessions'?<Sessions data={data}/>:page==='Events'?<section><div className="line"><h2>Recent events</h2><input placeholder="Filter events" value={query} onChange={e=>search(e.target.value)}/></div>{period&&<button onClick={()=>limit(null)}>{time(period[0])} – {time(period[1])} <X/></button>}<p>Showing matches from the latest 100 events</p>{data.stream.filter(e=>(!period||e.ts>=period[0]&&e.ts<=period[1])&&Object.values(e).join(' ').toLowerCase().includes(query.toLowerCase())).map(e=><article key={e.id}><div className="line"><b>{e.actor} · {e.kind.replaceAll('_',' ')}</b><small>{time(e.ts)}</small></div>{e.source} · {e.context?.layer} · {e.ip} · {e.target} · Risk {e.score??'pending'}</article>)}</section>:page==='Audit'?<section><History list={data.audit}/></section>:page==='Models'?<>
       <Benchmark/><p>{data.labels} confirmed labels · The newest 25% are held out for anomaly evaluation. Review false positives and misses before approval.</p>
       {models.map(m=><section key={m.id}><div className="line"><h2>{m.id.slice(0,8)} · {m.state}</h2>{admin&&m.state!=='active'&&<button onClick={()=>run('models/'+m.id+'/'+(m.state==='candidate'?'approve':'rollback'))}>{m.state==='candidate'?'Approve & activate':'Roll back'}</button>}</div>

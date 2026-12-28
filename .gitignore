@@ -11,6 +11,7 @@ models/
 *.db
 .docker-local/
 agent.lock
+agent-bridge.lock
 agent*.log
 UNSW_NB15_*-set.csv
 flow.joblib

@@ -1,5 +1,6 @@
 """Local-only Windows collector. No packet payloads, command lines or credentials."""
 import hashlib
+import sys
 import json
 import os
 import sqlite3
@@ -12,12 +13,15 @@ import psutil
 from collections import Counter
 
 ROOT = Path(__file__).resolve().parent
-env = dict(line.split("=",1) for line in (ROOT/".env").read_text().splitlines() if "=" in line)
+bridge = "--bridge" in sys.argv
+if not bridge:
+    env = dict(line.split("=",1) for line in (ROOT/".env").read_text().splitlines() if "=" in line)
 device = hashlib.sha256(os.environ["COMPUTERNAME"].encode()).hexdigest()[:12]
-store = sqlite3.connect(ROOT/"agent.db")
+store = sqlite3.connect(":memory:" if bridge else ROOT/"agent.db")
 store.execute("create table if not exists queue(id text primary key, payload text)")
 store.execute("create table if not exists checkpoints(channel text primary key, record integer)")
-client = httpx.Client(base_url="http://127.0.0.1:8080",headers={"X-Source-Key":env["SOURCE_KEY"]},trust_env=False,timeout=4)
+if not bridge:
+    client = httpx.Client(base_url="http://127.0.0.1:8080",headers={"X-Source-Key":env["SOURCE_KEY"]},trust_env=False,timeout=4)
 
 def emit(kind, layer, title, external=None, stamp=None, **fields):
     body = dict(kind=kind, actor="host."+device, ip="127.0.0.1", target=title,
@@ -54,15 +58,54 @@ def logs(channel, codes):
     return True
 
 def flush():
+    if bridge:
+        store.execute("delete from queue where rowid not in (select rowid from queue order by rowid desc limit 500)")
+        store.commit()
+        return
     for key,payload in store.execute("select id,payload from queue order by rowid limit 200").fetchall():
         response=client.post("/api/events",json=json.loads(payload))
         response.raise_for_status()
         store.execute("delete from queue where id=?",(key,))
         store.commit()
 
+def serve():
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    origin="https://secure-net-blond.vercel.app"
+    class Handler(BaseHTTPRequestHandler):
+        def respond(self, preflight=False):
+            if (self.headers.get("Host")!="127.0.0.1:18761" or self.headers.get("Origin")!=origin
+                    or self.path!="/samples"):
+                return self.send_error(403)
+            body=b""
+            if not preflight:
+                if self.headers.get("X-Sentinel")!="1":
+                    return self.send_error(403)
+                for key in self.headers.get("X-Ack","").split(",")[:20]:
+                    store.execute("delete from queue where id=?",(key,))
+                store.commit()
+                body=json.dumps([json.loads(row[0]) for row in store.execute(
+                    "select payload from queue order by rowid limit 20")]).encode()
+            self.send_response(200)
+            self.send_header("Access-Control-Allow-Origin",origin)
+            self.send_header("Access-Control-Allow-Headers","X-Sentinel, X-Ack")
+            self.send_header("Access-Control-Allow-Methods","GET")
+            self.send_header("Access-Control-Allow-Private-Network","true")
+            self.send_header("Cache-Control","no-store")
+            self.send_header("Content-Type","application/json")
+            self.end_headers()
+            self.wfile.write(body)
+        def do_OPTIONS(self):
+            self.respond(True)
+        def do_GET(self):
+            self.respond()
+    server=HTTPServer(("127.0.0.1",18761),Handler)
+    server.timeout=1
+    return server
+
 def main():
     import msvcrt
-    guard=open(ROOT/"agent.lock","a+b")
+    server=serve() if bridge else None
+    guard=open(ROOT/("agent-bridge.lock" if bridge else "agent.lock"),"a+b")
     msvcrt.locking(guard.fileno(),msvcrt.LK_NBLCK,1)
     old=set(psutil.pids())
     net=psutil.net_io_counters()
@@ -98,10 +141,15 @@ def main():
             old,net,previous=pids,current,tick
             store.commit()
             flush()
-            print("Sample delivered",len(peers),"TCP connections",security,defender,flush=True)
+            print("Sample queued" if bridge else "Sample delivered",len(peers),"TCP connections",security,defender,flush=True)
         except (OSError,httpx.HTTPError,sqlite3.Error) as exc:
             print(type(exc).__name__,flush=True)
-        time.sleep(15)
+        if bridge:
+            until=time.monotonic()+15
+            while time.monotonic()<until:
+                server.handle_request()
+        else:
+            time.sleep(15)
 
 if __name__=="__main__":
     main()

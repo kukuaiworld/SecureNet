@@ -35,6 +35,7 @@ def check():
             assert client.get(path).text == "fixture"
         assert client.get("/db.py").status_code == 404
         assert client.get("/api/dashboard").status_code == 401
+        assert client.post("/api/windows",json=[]).status_code == 401
         assert api.app.openapi_url is None
         event = dict(external="fixture", actor="tester", kind="access",
                      ts="2025-01-01T00:00:00Z", ip="192.0.2.1")
@@ -48,6 +49,12 @@ def check():
         assert client.post("/api/events", json=event, headers=headers).status_code == 503
         response = client.post("/api/login", json={"role":"admin","password":fixtures["ADMIN_PASSWORD"]})
         assert response.status_code == 200 and "secure" in response.headers["set-cookie"].lower()
+        sample=dict(event,external="pc1",actor="host.pc",kind="snapshot",
+                    context=dict(layer="host",device="pc",client="sentinel-windows"))
+        assert client.post("/api/windows",json=[event]).status_code==422
+        for _ in range(2):
+            assert client.post("/api/windows",json=[sample]).status_code==202
+        assert worker.step()
         assert "no-store" in response.headers["cache-control"]
         assert client.post("/api/replay", json={}).status_code in (403,404)
         assert client.post("/api/logout", headers={"Sec-Fetch-Site":"cross-site"}).status_code == 403
