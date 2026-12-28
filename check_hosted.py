@@ -27,7 +27,8 @@ def check():
         with patch.dict(os.environ, ADMIN_PASSWORD=bad):
             with pytest.raises(RuntimeError):
                 detector.secret("ADMIN_PASSWORD")
-    assert db.database_url(os.environ["DATABASE_URL"]).query["sslrootcert"] == "system"
+    ca = Path("/etc/ssl/certs/ca-certificates.crt")
+    assert db.database_url(os.environ["DATABASE_URL"]).query["sslrootcert"] == (str(ca) if ca.is_file() else "system")
     with TestClient(api.app, base_url="https://test.invalid") as client:
         assert client.get("/health").json() == {"ok": True}
         for path in ("/", "/app.js", "/app.css"):

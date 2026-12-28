@@ -26,7 +26,9 @@ class DatabaseURLTests(unittest.TestCase):
             self.assertEqual(url.host, HOST)
             self.assertEqual(url.drivername, "postgresql+psycopg")
             self.assertEqual(dict(url.query), {"sslmode": "verify-full",
-                             "sslrootcert": "system", "channel_binding": "require"})
+                             "sslrootcert": "/etc/ssl/certs/ca-certificates.crt"
+                             if Path("/etc/ssl/certs/ca-certificates.crt").is_file() else "system",
+                             "channel_binding": "require"})
 
     def test_reject_unsafe_inputs(self):
         validate = load_validator(True)

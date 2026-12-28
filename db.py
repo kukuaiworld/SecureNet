@@ -22,7 +22,9 @@ def database_url(raw):
             or not url.host or url.query.get("sslmode") != "verify-full"
             or set(url.query) - {"sslmode", "channel_binding"}):
         raise RuntimeError("Use managed PostgreSQL with verify-full TLS")
-    return url.set(drivername="postgresql+psycopg").update_query_dict({"sslrootcert":"system"})
+    ca = "/etc/ssl/certs/ca-certificates.crt"
+    return url.set(drivername="postgresql+psycopg").update_query_dict({
+        "sslrootcert": ca if os.path.isfile(ca) else "system"})
 
 if hosted and os.getenv("DEMO", "0") != "0":
     raise RuntimeError("Demo disabled on hosted deployments")
