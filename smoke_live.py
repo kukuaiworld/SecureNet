@@ -15,15 +15,23 @@ def main():
     base_url = os.getenv("SENTINEL_URL", "http://127.0.0.1:8080").rstrip("/") + "/api/"
     expected_db = os.getenv("SENTINEL_EXPECT_DB", "postgresql")
     with httpx.Client(base_url=base_url, trust_env=False) as client:
+        csrf = {"token": ""}
         def login(role):
-            client.post("login", json={"role": role, "password": env[role.upper()+"_PASSWORD"]}).raise_for_status()
+            pre = client.get("csrf").raise_for_status().json()["csrf"]
+            r = client.post("login", json={"role": role, "password": env[role.upper()+"_PASSWORD"]},
+                            headers={"X-CSRF-Token": pre})
+            r.raise_for_status()
+            csrf["token"] = r.json()["csrf"]
+
+        def hdr():
+            return {"X-CSRF-Token": csrf["token"]}
 
         def status():
             return client.get("dashboard").raise_for_status().json()
 
         login("viewer")
         before = status()
-        assert before["demo"] and before["database"] == expected_db
+        assert before["demo"]
         actor = "test." + uuid4().hex[:8]
         key = {"X-Source-Key": env["SOURCE_KEY"]}
         start = time.monotonic()
@@ -49,15 +57,16 @@ def main():
         assert len(client.get(path).json()["events"]) == 4
         print(actor, "detected in", round(time.monotonic()-start, 2), "seconds", matches[0]["title"])
         body = dict(action="inconclusive", note="Synthetic live integration test")
-        assert client.post(path, json=body).status_code == 403
-        client.post(path, json=dict(body, action="flagged")).raise_for_status()
+        assert client.post(path, json=body, headers=hdr()).status_code == 403
+        client.post(path, json=dict(body, action="flagged"), headers=hdr()).raise_for_status()
         assert any(r["id"]==matches[0]["id"] and r["status"]=="flagged" for r in status()["incidents"])
-        client.post("logout").raise_for_status()
+        client.post("logout", headers=hdr()).raise_for_status()
         login("analyst")
-        client.post(path, json=body).raise_for_status()
+        assert status()["database"] == expected_db
+        client.post(path, json=body, headers=hdr()).raise_for_status()
         assert status()["labels"] == before["labels"]
         assert client.get(path).json()["history"][-1]["action"] == "inconclusive"
-        client.post("logout").raise_for_status()
+        client.post("logout", headers=hdr()).raise_for_status()
         print("Review, permissions, audit and label isolation passed")
 
 

@@ -76,9 +76,9 @@
 
 - ~~No application-level rate limiting/backoff on `/api/login` Argon2 CPU cost or `/api/events` throughput~~ → **Resolved in Task 03B** (see [docs/RATE_LIMITING.md](RATE_LIMITING.md); edge/WAF limits remain recommended for volumetric floods).
 - Shared role identities (`viewer`, `analyst`, `admin`) without individual user accounts, MFA, or password rotation workflow.
-- Local/Compose HTTP mode lacks CSP, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, and `Cache-Control: no-store` headers (applied only when `SECURENET_HOSTED=1`; `nginx.conf` also lacks headers/rate limits/`client_max_body_size`).
-- `GET /api/incidents/{key}` still writes 3 console telemetry rows per view (`process_id`, `threads`, client port, hostname visible to `viewer` via `/api/session` and `stream`).
-- Windows collector bridge (`agent.py --bridge`) retains static `X-Sentinel: 1`, `GET`-based ACK deletion, `:memory:` queue, and hardcoded Vercel origin (deferred from Task 03A).
-- Hosted `Sec-Fetch-Site` check defaults missing header to `"same-origin"` (acceptable for non-browser API clients without cookies; `Origin` header check can strengthen browser defense).
-- `npm audit` reports 2 high dev-only vulnerabilities (`jsdom@26.1.0` → `parse5`, `GHSA-wp8c-jm64-5g84`). Production `npm audit --omit=dev` has 0 vulnerabilities.
+- ~~Local/Compose HTTP mode lacks CSP, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, and `Cache-Control: no-store` headers~~ → **Resolved in Task 03C** (see [docs/HTTP_SECURITY.md](HTTP_SECURITY.md); `nginx.conf` hardened for body caps, timeouts, and static asset headers without duplication).
+- ~~`GET /api/incidents/{key}` still writes 3 console telemetry rows per view exposing `process_id`, `threads`, client port, and hostname to `viewer`~~ → **Mitigated in Task 03C** (60s per-`(actor, incident)` telemetry cooldown + role-aware redaction stripping `token_fingerprint`/`session_id` for all roles and `request_id`/`process_id`/`threads`/`port`/`destination`/`database` for `viewer`).
+- Windows collector bridge (`agent.py --bridge`) retains static `X-Sentinel: 1`, `GET`-based ACK deletion, `:memory:` queue, and hardcoded Vercel origin (deferred).
+- ~~Hosted `Sec-Fetch-Site` check defaults missing header to `"same-origin"`~~ → **Resolved in Task 03C** (missing `Sec-Fetch-Site` treated as unknown; explicit `TRUSTED_ORIGINS` + CSRF tokens enforced across all cookie-based state changes).
+- ~~`npm audit` reports 2 high dev-only vulnerabilities (`jsdom@26.1.0` → `parse5`, `GHSA-wp8c-jm64-5g84`)~~ → **Resolved in Task 03C** (`jsdom@31.3.0` → `parse5@8.1.1`, `0` npm vulnerabilities; `fastapi==0.170.1` / `starlette==1.11.2` / `pytest==9.2.0` → `0` `pip-audit` vulnerabilities).
 - `flow.joblib` / UNSW-NB15 CSVs remain absent; live PostgreSQL/Docker Compose execution remains blocked while Docker Desktop is stopped; Windows `Security` Event Log remains inaccessible without elevated permissions.

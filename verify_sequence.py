@@ -10,7 +10,10 @@ def verify():
              if "=" in line and not line.strip().startswith("#"))
     base_url=os.getenv("SENTINEL_URL","http://127.0.0.1:8080").rstrip("/")+"/api/"
     with httpx.Client(base_url=base_url,trust_env=False) as c:
-        c.post("login",json=dict(role="viewer",password=env["VIEWER_PASSWORD"])).raise_for_status()
+        pre = c.get("csrf").raise_for_status().json()["csrf"]
+        r_login = c.post("login",json=dict(role="viewer",password=env["VIEWER_PASSWORD"]),headers={"X-CSRF-Token":pre})
+        r_login.raise_for_status()
+        csrf = {"X-CSRF-Token": r_login.json()["csrf"]}
         try:
             assert c.get("dashboard").json()["demo"]
             tag=uuid.uuid4().hex[:10]
@@ -37,7 +40,7 @@ def verify():
                 time.sleep(.25)
             raise RuntimeError("No matching sequence in 30s")
         finally:
-            c.post("logout")
+            c.post("logout",headers=csrf)
 
 if __name__=="__main__":
     verify()

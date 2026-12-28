@@ -4,8 +4,17 @@ import {ShieldCheck,Eye,EyeOff,ArrowRight,LockKeyhole,Radio,Inbox,Boxes,ScrollTe
 import './style.css'
 
 const time=t=>new Date(t*1000).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'})
+let csrfToken=''
+async function ensureCsrf(){
+  const r=await fetch('/api/csrf',{credentials:'same-origin'})
+  if(!r.ok)throw Error('Unable to initialize security token')
+  const d=await r.json()
+  if(d.csrf)csrfToken=d.csrf
+}
 async function api(path,body){
-  const response=await fetch('/api/'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
+  if(body!==undefined&&path==='login')await ensureCsrf()
+  const headers=body===undefined?{}:{'Content-Type':'application/json','X-CSRF-Token':csrfToken}
+  const response=await fetch('/api/'+path,body===undefined?{}:{method:'POST',headers,body:JSON.stringify(body)})
   if(response.status===401 && path!=='login')return null
   let data={}
   try{data=await response.json()}catch{}
@@ -20,6 +29,8 @@ async function api(path,body){
     err.retryAfter=retryAfter
     throw err
   }
+  if(path==='logout')csrfToken=''
+  else if(data.csrf)csrfToken=data.csrf
   return data
 }
 function Brand(){
@@ -288,7 +299,7 @@ function App(){
   const menu=[['Incidents',Radio],['Events',Activity],['Monitoring',Layers],['Sessions',ShieldCheck],['Review queue',Inbox],['Models',Boxes],...(role==='viewer'?[]:[['Audit',ScrollText]])]
   return <>{alert}<header><Brand/><nav>{menu.map(([name,Icon])=><button key={name} className={page===name?'selected':''} onClick={()=>{go(name)}}><Icon/>{name}</button>)}</nav>
     <button className="quiet" title="Sign out" onClick={()=>run('logout',{},()=>{tab('Incidents');open(null)})}>{role}<LogOut/></button></header>
-    <main aria-busy={busy}><div className="line"><div><h1>{page==='Incidents'?'Security overview':page}</h1><div className="health"><small className={online?"live":"down"}>{offline?"Disconnected":online?"Worker online":"No heartbeat"}</small><small>{data.database==='postgresql'?'PostgreSQL':'SQLite'}</small><small>{data.pending} pending · {data.failed} failed</small></div></div>
+    <main aria-busy={busy}><div className="line"><div><h1>{page==='Incidents'?'Security overview':page}</h1><div className="health"><small className={online?"live":"down"}>{offline?"Disconnected":online?"Worker online":"No heartbeat"}</small><small>{data.database?(data.database==='postgresql'?'PostgreSQL':'SQLite'):'Protected DB'}</small><small>{data.pending} pending · {data.failed} failed</small></div></div>
     <Alerts data={data}/>{admin&&data.demo&&page==='Incidents'&&<button onClick={()=>run('replay')}><RefreshCw/>Replay demo</button>}
     {admin&&page==='Models'&&<button onClick={()=>run('train')}>Train candidate</button>}</div>
     {admin&&location.origin==='https://secure-net-blond.vercel.app'&&<WindowsLink visible={page==='Monitoring'}/>}

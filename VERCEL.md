@@ -23,7 +23,9 @@ project before opening traffic. Ordinary preview deployments do not run daemons.
 
 - Set PORT to 8000. Both images set SECURENET_HOSTED=1. Keep it enabled.
   Leave DEMO unset or set it to 0. HTTPS is required. Use the same origin
-  for the UI and API. Keep production secrets out of previews. Vercel passes
+  for the UI and API, and set TRUSTED_ORIGINS to the exact allowed HTTPS
+  origin(s) (no wildcards) when serving custom domains. Keep production
+  secrets out of previews. Vercel passes
   deployment variables as daemon build arguments. Neither Dockerfile declares
   secret ARGs. Review build changes and restrict project and build access.
 - Use a fresh, dedicated managed PostgreSQL database near compute with backups,

@@ -74,8 +74,11 @@ def test_health_endpoints_and_windows_route():
                 assert r_stale.json()["worker"]["ok"] is False
 
                 # Viewer cannot call /api/windows
-                rv = client.post("/api/login", json={"role": "viewer", "password": os.environ["VIEWER_PASSWORD"]})
+                pre = client.get("/api/csrf").json()["csrf"]
+                rv = client.post("/api/login", json={"role": "viewer", "password": os.environ["VIEWER_PASSWORD"]},
+                                 headers={"X-CSRF-Token": pre})
                 assert rv.status_code == 200
+                client.headers["X-CSRF-Token"] = rv.json()["csrf"]
                 assert client.post("/api/windows", json=[]).status_code == 403
 
                 # Corrupt active model artifact fails health check

@@ -20,7 +20,20 @@ async function until(check){
   }
   throw Error('Timeout waiting for '+check)
 }
-let cookie=''
+const jar=new Map()
+let lastCsrf=''
+function cookieHeader(){return Array.from(jar.entries()).map(([k,v])=>k+'='+v).join('; ')}
+function saveCookies(headers){
+  const list=typeof headers.getSetCookie==='function'?headers.getSetCookie():(headers.has('set-cookie')?[headers.get('set-cookie')]:[])
+  for(const raw of list){
+    const pair=raw.split(';')[0]
+    const idx=pair.indexOf('=')
+    if(idx<0)continue
+    const name=pair.slice(0,idx).trim(),val=pair.slice(idx+1).trim()
+    if(!val||/max-age=0/i.test(raw))jar.delete(name)
+    else jar.set(name,val)
+  }
+}
 const notifications=[]
 w.Notification=class {
   static permission='granted'
@@ -30,14 +43,20 @@ w.Notification=class {
 let testAlert=false
 w.requestAnimationFrame=fn=>w.setTimeout(fn,0)
 w.Element.prototype.scrollIntoView=()=>{}
-w.fetch=async(path,options)=>{
+w.fetch=async(path,options={})=>{
+  const cookie=cookieHeader()
   const response=await fetch(new URL(path,url),{...options,redirect:'error',
-    headers:{...options.headers,cookie}})
-  if(response.headers.has('set-cookie'))cookie=response.headers.get('set-cookie').split(';')[0]
-  if(testAlert&&path.startsWith('/api/dashboard')&&response.ok){
-    const data=await response.json()
-    data.incidents.unshift({...data.incidents[0],id:'ui-fixture',status:'open',title:'Notification test',score:92})
-    return Response.json(data)
+    headers:{...options.headers,...(cookie?{cookie}:{})}})
+  saveCookies(response.headers)
+  if(path==='/api/csrf'||path==='/api/login'||path.startsWith('/api/dashboard')){
+    if(response.ok){
+      const data=await response.json()
+      if(data.csrf)lastCsrf=data.csrf
+      if(testAlert&&path.startsWith('/api/dashboard')){
+        data.incidents.unshift({...data.incidents[0],id:'ui-fixture',status:'open',title:'Notification test',score:92})
+      }
+      return new Response(JSON.stringify(data),{status:response.status,headers:response.headers})
+    }
   }
   return response
 }
@@ -93,6 +112,6 @@ try{
   await until(()=>get('input[type=password]'))
   console.log('Passed login, activity, risk, evidence, monitoring, sessions, benchmark, simulated notification and logout')
 }finally{
-  if(cookie)await w.fetch('/api/logout',{method:'POST'})
+  if(jar.has('sid')&&lastCsrf)await w.fetch('/api/logout',{method:'POST',headers:{'X-CSRF-Token':lastCsrf}})
   w.close()
 }

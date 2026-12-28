@@ -15,8 +15,11 @@ from db import engine
 
 
 def signin(client, role):
-    response = client.post("/api/login", json=dict(role=role, password="test-password-"+role.upper()))
+    pre = client.get("/api/csrf").json()["csrf"]
+    response = client.post("/api/login", json=dict(role=role, password="test-password-"+role.upper()),
+                           headers={"X-CSRF-Token": pre})
     assert response.status_code == 200, response.text
+    client.headers["X-CSRF-Token"] = response.json()["csrf"]
 
 
 def test_lifecycle():
@@ -48,17 +51,24 @@ def test_lifecycle():
         while step():
             pass
         stream=dashboard()["stream"]
-        request=next(e for e in stream if (e["context"] or {}).get("request_id"))
-        trace=client.get("/api/session",params={"key":request["session"]}).json()
-        assert {e["context"]["layer"] for e in trace}=={"application","api","network","host"}
-        assert len({e["context"]["request_id"] for e in trace if e["context"]["request_id"]})==1
-        assert any(e["context"]["process_id"]>0 for e in trace)
+        # Viewer receives redacted context without internal PIDs, threads, request IDs, or token fingerprints
+        viewer_console=[e for e in stream if e["source"]=="console" and (e["context"] or {}).get("layer")=="host"]
+        assert all("process_id" not in e["context"] and "threads" not in e["context"] for e in viewer_console)
+        assert all("token_fingerprint" not in (e["context"] or {}) and "request_id" not in (e["context"] or {}) for e in stream)
+        assert dashboard()["database"] is None
         def act(i, action):
             return client.post(paths[i], json=dict(action=action, note="Test reason")).status_code
         assert act(0, "malicious") == 403
         assert act(0, "flagged") == 200
         assert dashboard()["labels"] == 0
         signin(client, "analyst")
+        stream=dashboard()["stream"]
+        request=next(e for e in stream if (e["context"] or {}).get("request_id"))
+        trace=client.get("/api/session",params={"key":request["session"]}).json()
+        assert {e["context"]["layer"] for e in trace}=={"application","api","network","host"}
+        assert len({e["context"]["request_id"] for e in trace if e["context"]["request_id"]})==1
+        assert any(e["context"]["process_id"]>0 for e in trace)
+        assert all("token_fingerprint" not in (e["context"] or {}) for e in trace)
         assert act(0, "inconclusive") == 200
         assert dashboard()["labels"] == 0
         assert client.post("/api/train").status_code == 403

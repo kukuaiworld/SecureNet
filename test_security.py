@@ -119,8 +119,11 @@ def test_rbac_audit_confidentiality_and_incident_transitions():
             import api, db, worker
 
             def login(client, role):
-                r = client.post("/api/login", json={"role": role, "password": os.environ[role.upper() + "_PASSWORD"]})
+                pre = client.get("/api/csrf").json()["csrf"]
+                r = client.post("/api/login", json={"role": role, "password": os.environ[role.upper() + "_PASSWORD"]},
+                                headers={"X-CSRF-Token": pre})
                 assert r.status_code == 200, r.text
+                client.headers["X-CSRF-Token"] = r.json()["csrf"]
                 return r
 
             with TestClient(api.app, base_url="https://testserver") as client:
@@ -245,7 +248,9 @@ def test_session_security_expiration_and_rotation():
 
             with TestClient(api.app, base_url="https://testserver") as client:
                 # Login sets HttpOnly, SameSite=strict, Secure=true when HTTPS=1
-                r1 = client.post("/api/login", json={"role": "viewer", "password": os.environ["VIEWER_PASSWORD"]})
+                pre1 = client.get("/api/csrf").json()["csrf"]
+                r1 = client.post("/api/login", json={"role": "viewer", "password": os.environ["VIEWER_PASSWORD"]},
+                                 headers={"X-CSRF-Token": pre1})
                 assert r1.status_code == 200
                 cookie_hdr = r1.headers["set-cookie"].lower()
                 assert "httponly" in cookie_hdr
@@ -256,7 +261,9 @@ def test_session_security_expiration_and_rotation():
                 assert viewer_sid
 
                 # Re-login as analyst rotates cookie and invalidates old viewer token
-                r2 = client.post("/api/login", json={"role": "analyst", "password": os.environ["ANALYST_PASSWORD"]})
+                pre2 = client.get("/api/csrf").json()["csrf"]
+                r2 = client.post("/api/login", json={"role": "analyst", "password": os.environ["ANALYST_PASSWORD"]},
+                                 headers={"X-CSRF-Token": pre2})
                 assert r2.status_code == 200
                 analyst_sid = client.cookies.get("sid")
                 assert analyst_sid and analyst_sid != viewer_sid
@@ -269,10 +276,12 @@ def test_session_security_expiration_and_rotation():
                 assert client.get("/api/dashboard").status_code == 401
 
                 # Fresh login -> logout invalidates session & emits logout audit + event
-                r3 = client.post("/api/login", json={"role": "viewer", "password": os.environ["VIEWER_PASSWORD"]})
+                pre3 = client.get("/api/csrf").json()["csrf"]
+                r3 = client.post("/api/login", json={"role": "viewer", "password": os.environ["VIEWER_PASSWORD"]},
+                                 headers={"X-CSRF-Token": pre3})
                 assert r3.status_code == 200
                 active_sid = client.cookies.get("sid")
-                r_out = client.post("/api/logout")
+                r_out = client.post("/api/logout", headers={"X-CSRF-Token": r3.json()["csrf"]})
                 assert r_out.status_code == 200
                 assert "secure" in r_out.headers["set-cookie"].lower()
                 assert client.get("/api/dashboard").status_code == 401
@@ -298,11 +307,12 @@ def test_failed_login_isolation_and_trusted_proxy_ips():
             import api, db
 
             with TestClient(api.app, client=("198.51.100.5", 45000)) as client:
+                pre = client.get("/api/csrf").json()["csrf"]
                 for _ in range(25):
                     r = client.post(
                         "/api/login",
                         json={"role": "admin", "password": "wrong-password-attempt"},
-                        headers={"X-Forwarded-For": "203.0.113.99"},
+                        headers={"X-Forwarded-For": "203.0.113.99", "X-CSRF-Token": pre},
                     )
                     assert r.status_code == 401
                     assert r.json() == {"detail": "Invalid credentials"}
@@ -340,10 +350,11 @@ def test_failed_login_isolation_and_trusted_proxy_ips():
             import api, db
 
             with TestClient(api.app, client=("10.0.0.2", 45000)) as client:
+                pre = client.get("/api/csrf").json()["csrf"]
                 r = client.post(
                     "/api/login",
                     json={"role": "admin", "password": "wrong-password-attempt"},
-                    headers={"X-Forwarded-For": "192.0.2.250, 203.0.113.42, 10.0.0.1"},
+                    headers={"X-Forwarded-For": "192.0.2.250, 203.0.113.42, 10.0.0.1", "X-CSRF-Token": pre},
                 )
                 assert r.status_code == 401
                 with db.engine.connect() as c:

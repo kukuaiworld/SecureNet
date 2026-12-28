@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import threading
 from contextlib import asynccontextmanager, nullcontext
@@ -33,6 +34,77 @@ APP_VERSION = "1.0.0"
 WORKER_STALE_SECONDS = 16
 COOKIE_SECURE = hosted or os.getenv("HTTPS") == "1"
 demo = os.getenv("DEMO") == "1"
+CSP_POLICY = (
+    "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    f"connect-src 'self'{' http://127.0.0.1:18761' if hosted else ''}; "
+    "img-src 'self' data:; font-src 'self'; frame-ancestors 'none'; "
+    "object-src 'none'; base-uri 'none'; form-action 'self'"
+)
+PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+_ORIGIN_RE = re.compile(r"^https?://[A-Za-z0-9.\-\[\]:]+$")
+
+def _parse_trusted_origins():
+    raw = os.getenv("TRUSTED_ORIGINS", "")
+    items = []
+    if raw.strip():
+        for entry in raw.split(","):
+            origin = entry.strip()
+            if not origin:
+                continue
+            if origin == "*" or "*" in origin or not _ORIGIN_RE.fullmatch(origin):
+                raise RuntimeError(f"Invalid TRUSTED_ORIGINS entry: {origin}")
+            items.append(origin)
+        return frozenset(items)
+    if hosted:
+        for env_name in ("VERCEL_PROJECT_PRODUCTION_URL", "VERCEL_URL"):
+            host = os.getenv(env_name, "").strip()
+            if host:
+                origin = f"https://{host}"
+                if _ORIGIN_RE.fullmatch(origin):
+                    items.append(origin)
+        return frozenset(items)
+    api_port = os.getenv("API_PORT", "8000").strip() or "8000"
+    for port in {"8000", "8080", api_port}:
+        if port.isdigit() and 1 <= int(port) <= 65535:
+            items.append(f"http://127.0.0.1:{port}")
+            items.append(f"http://localhost:{port}")
+    return frozenset(items)
+
+TRUSTED_ORIGINS = _parse_trusted_origins()
+
+def _apply_security_headers(response, path, origin=None):
+    response.headers["Content-Security-Policy"] = CSP_POLICY
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = PERMISSIONS_POLICY
+    if hosted or path.startswith("/api/") or path == "/health":
+        response.headers["Cache-Control"] = "private, no-store"
+    else:
+        response.headers["Cache-Control"] = "no-cache"
+    if COOKIE_SECURE:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    if origin and origin in TRUSTED_ORIGINS:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Access-Control-Allow-Credentials"] = "true"
+        response.headers["Vary"] = "Origin"
+    return response
+
+def _csrf_key():
+    return hashlib.sha256(b"sentinel-csrf:" + source_key.encode()).digest()
+
+def _session_csrf(sid):
+    return hmac.new(_csrf_key(), digest(sid).encode(), hashlib.sha256).hexdigest()
+
+_ALL_HIDDEN_CONTEXT_KEYS = frozenset({"token_fingerprint", "session_id"})
+_VIEWER_HIDDEN_CONTEXT_KEYS = frozenset({"request_id", "process_id", "threads", "port", "destination"})
+
+def _redact_event(item, who):
+    ctx = item.get("context")
+    if isinstance(ctx, dict):
+        hidden = _ALL_HIDDEN_CONTEXT_KEYS | (_VIEWER_HIDDEN_CONTEXT_KEYS if who == "viewer" else frozenset())
+        item["context"] = {k: v for k, v in ctx.items() if k not in hidden}
+    return item
 
 def _parse_trusted_proxies(raw):
     nets = []
@@ -195,6 +267,7 @@ MAX_DASHBOARD_SESSIONS = _env_int("MAX_DASHBOARD_SESSIONS", 100, 10, 1000)
 MAX_DASHBOARD_AUDIT = _env_int("MAX_DASHBOARD_AUDIT", 100, 10, 1000)
 MAX_DASHBOARD_SENSORS = _env_int("MAX_DASHBOARD_SENSORS", 20, 5, 200)
 MAX_SESSION_EVENTS = _env_int("MAX_SESSION_EVENTS", 500, 10, 2000)
+INCIDENT_VIEW_LOG_COOLDOWN = _env_int("INCIDENT_VIEW_LOG_COOLDOWN_SECONDS", 60, 0, 3600)
 
 _rl_sqlite_lock = threading.RLock()
 _rl_cleanup_lock = threading.Lock()
@@ -453,17 +526,33 @@ app = FastAPI(lifespan=lifespan, openapi_url=None if hosted else "/openapi.json"
 if hosted:
     @app.exception_handler(RequestValidationError)
     async def invalid(request, exc):
-        return JSONResponse({"detail":"Invalid request"}, status_code=422)
+        return JSONResponse({"detail": "Invalid request"}, status_code=422)
 
-    @app.middleware("http")
-    async def protect(request, call_next):
-        if request.method == "POST" and request.headers.get("sec-fetch-site", "same-origin") != "same-origin":
-            return Response(status_code=403)
+@app.middleware("http")
+async def protect(request: Request, call_next):
+    path = request.url.path
+    origin = request.headers.get("origin", "").strip()
+    is_m2m = path == "/api/events" and request.method == "POST"
+    if request.method == "OPTIONS" and path.startswith("/api/"):
+        if origin and origin in TRUSTED_ORIGINS:
+            resp = Response(status_code=204)
+            resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+            resp.headers["Access-Control-Allow-Headers"] = "Content-Type, X-CSRF-Token"
+            resp.headers["Access-Control-Max-Age"] = "600"
+            return _apply_security_headers(resp, path, origin)
+        return _apply_security_headers(JSONResponse({"detail": "Untrusted origin"}, status_code=403), path)
+    if not is_m2m and request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        if origin and origin not in TRUSTED_ORIGINS:
+            return _apply_security_headers(JSONResponse({"detail": "Untrusted origin"}, status_code=403), path)
+        fetch_site = request.headers.get("sec-fetch-site")
+        if fetch_site is not None and fetch_site.strip().lower() != "same-origin":
+            return _apply_security_headers(JSONResponse({"detail": "Cross-site request blocked"}, status_code=403), path)
+    try:
         response = await call_next(request)
-        response.headers["Cache-Control"] = "private, no-store"
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Content-Security-Policy"] = "default-src 'self'; connect-src 'self' http://127.0.0.1:18761; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
-        return response
+    except Exception:
+        logging.exception("Unhandled error path=%s", path)
+        response = JSONResponse({"detail": "Internal server error"}, status_code=500)
+    return _apply_security_headers(response, path, origin or None)
 
 class Login(BaseModel):
     role: Literal["viewer", "analyst", "admin"]
@@ -525,10 +614,20 @@ def health(response: Response, require_worker: bool = False):
         "worker": {"ok": worker_ok, "age_seconds": worker_age, "stale_after_seconds": WORKER_STALE_SECONDS},
     }
 
+@app.get("/api/csrf")
+def get_csrf(response: Response, csrf_pre: str = Cookie("")):
+    token = csrf_pre if 32 <= len(csrf_pre) <= 128 else secrets.token_urlsafe(32)
+    response.set_cookie("csrf_pre", token, httponly=True, samesite="strict", max_age=3600,
+                        secure=COOKIE_SECURE)
+    return {"csrf": token}
+
 @app.post("/api/login")
-async def login(request: Request, response: Response, sid: str = Cookie("")):
+async def login(request: Request, response: Response, sid: str = Cookie(""),
+                csrf_pre: str = Cookie(""), x_csrf_token: str = Header("")):
     ip = client_ip(request)
     consume_limit("login_ip", ip, RATE_LOGIN_IP_LIMIT, RATE_LOGIN_IP_WINDOW, "/api/login", ip)
+    if not csrf_pre or not x_csrf_token or not secrets.compare_digest(x_csrf_token.encode(), csrf_pre.encode()):
+        raise HTTPException(403, "Invalid CSRF token")
     payload = await read_json_limited(request, MAX_BODY_BYTES_DEFAULT, "/api/login", ip)
     try:
         data = Login.model_validate(payload)
@@ -569,9 +668,10 @@ async def login(request: Request, response: Response, sid: str = Cookie("")):
         c.execute(tokens.insert().values(id=digest(token), who=data.role, expires=now()+28800))
         response.set_cookie("sid", token, httponly=True, samesite="strict", max_age=28800,
                             secure=COOKIE_SECURE)
+        response.delete_cookie("csrf_pre", httponly=True, samesite="strict", secure=COOKIE_SECURE)
         log(c, data.role, "login", data.role, ip)
         observe(c, data.role, "login_success", "/login", token, ip)
-    return {"role": data.role}
+    return {"role": data.role, "csrf": _session_csrf(token)}
 
 def user(sid: str = Cookie("")):
     if not sid:
@@ -582,7 +682,18 @@ def user(sid: str = Cookie("")):
             raise HTTPException(401, "Sign in required")
         return who
 
+def user_csrf(who=Depends(user), sid: str = Cookie(""), x_csrf_token: str = Header("")):
+    expected = _session_csrf(sid)
+    if not x_csrf_token or not secrets.compare_digest(x_csrf_token.encode(), expected.encode()):
+        raise HTTPException(403, "Invalid CSRF token")
+    return who
+
 def admin(who=Depends(user)):
+    if who != "admin":
+        raise HTTPException(403, "Administrator required")
+    return who
+
+def admin_csrf(who=Depends(user_csrf)):
     if who != "admin":
         raise HTTPException(403, "Administrator required")
     return who
@@ -592,17 +703,23 @@ def source_auth(x_source_key: str = Header("")):
         raise HTTPException(403, "Unknown source")
 
 @app.post("/api/logout")
-def logout(request: Request, response: Response, sid: str = Cookie("")):
+def logout(request: Request, response: Response, sid: str = Cookie(""), x_csrf_token: str = Header("")):
     if sid:
         token_hash = digest(sid)
         with engine.begin() as c:
             who = c.scalar(select(tokens.c.who).where(tokens.c.id == token_hash, tokens.c.expires > now()))
-            c.execute(delete(tokens).where(tokens.c.id == token_hash))
             if who:
+                expected = _session_csrf(sid)
+                if not x_csrf_token or not secrets.compare_digest(x_csrf_token.encode(), expected.encode()):
+                    raise HTTPException(403, "Invalid CSRF token")
+                c.execute(delete(tokens).where(tokens.c.id == token_hash))
                 ip = client_ip(request)
                 log(c, who, "logout", who, ip)
                 observe(c, who, "logout", "/logout", sid, ip)
+            else:
+                c.execute(delete(tokens).where(tokens.c.id == token_hash))
     response.delete_cookie("sid", httponly=True, samesite="strict", secure=COOKIE_SECURE)
+    response.delete_cookie("csrf_pre", httponly=True, samesite="strict", secure=COOKIE_SECURE)
     return {"ok": True}
 
 class ProcessCount(BaseModel):
@@ -719,7 +836,7 @@ async def ingest(request: Request, x_source_key: str = Header(""), _=Depends(sou
         raise
 
 @app.post("/api/windows", status_code=202)
-async def windows(request: Request, who=Depends(admin)):
+async def windows(request: Request, who=Depends(admin_csrf)):
     ip = client_ip(request)
     key = f"{who}:{ip}"
     consume_limit("windows", key, RATE_WINDOWS_LIMIT, RATE_WINDOWS_WINDOW, "/api/windows", key)
@@ -769,7 +886,7 @@ def replay(c):
                     size=140000000 if i%5 == 3 else 0), "demo")
 
 @app.post("/api/replay")
-def replay_demo(who=Depends(admin)):
+def replay_demo(who=Depends(admin_csrf)):
     if not demo:
         raise HTTPException(404)
     consume_limit("replay", who, RATE_REPLAY_LIMIT, 60, "/api/replay", who)
@@ -782,7 +899,7 @@ def rows(c, query):
     return [dict(r) for r in c.execute(query).mappings()]
 
 @app.get("/api/dashboard")
-def dashboard(request: Request, who=Depends(user), hours: int = 6):
+def dashboard(request: Request, who=Depends(user), sid: str = Cookie(""), hours: int = 6):
     ip = client_ip(request)
     consume_limit("dashboard", f"{who}:{ip}", RATE_DASHBOARD_LIMIT, 60, "/api/dashboard", f"{who}:{ip}")
     if hours not in (1, 6, 24):
@@ -796,7 +913,11 @@ def dashboard(request: Request, who=Depends(user), hours: int = 6):
         for i, n in c.execute(select(bucket, func.count()).where(
                 events.c.ts.between(start, stamp)).group_by(bucket)):
             counts[max(0, min(23, int(i)))] = n
-        return dict(role=who, demo=demo, clock=stamp, hours=hours, counts=counts,
+        stream = [_redact_event(item, who) for item in rows(c, select(
+            events.c.id, events.c.actor, events.c.kind, events.c.ts, events.c.score,
+            events.c.source, events.c.target, events.c.ip, events.c.context, events.c.session)
+            .order_by(events.c.ts.desc()).limit(MAX_DASHBOARD_STREAM))]
+        return dict(role=who, csrf=_session_csrf(sid), demo=demo, clock=stamp, hours=hours, counts=counts,
                     sensors=rows(c,select(events.c.ts,events.c.kind,events.c.context,events.c.features)
                         .where(events.c.source=="windows",events.c.kind.in_(["flow","snapshot"]))
                         .order_by(events.c.ts.desc()).limit(MAX_DASHBOARD_SENSORS)),
@@ -804,10 +925,9 @@ def dashboard(request: Request, who=Depends(user), hours: int = 6):
                         func.max(events.c.ts).label("end"),func.count().label("count"),
                         func.max(events.c.score).label("risk")).where(events.c.session.is_not(None))
                         .group_by(events.c.session).order_by(func.max(events.c.ts).desc()).limit(MAX_DASHBOARD_SESSIONS)),
-                    worker=c.scalar(select(heartbeat.c.ts).order_by(heartbeat.c.ts.desc()).limit(1)), database=c.dialect.name,
-                    stream=rows(c, select(events.c.id, events.c.actor, events.c.kind, events.c.ts,
-                        events.c.score, events.c.source, events.c.target, events.c.ip, events.c.context,events.c.session)
-                        .order_by(events.c.ts.desc()).limit(MAX_DASHBOARD_STREAM)),
+                    worker=c.scalar(select(heartbeat.c.ts).order_by(heartbeat.c.ts.desc()).limit(1)),
+                    database=c.dialect.name if who != "viewer" else None,
+                    stream=stream,
                     events=c.scalar(select(func.count()).select_from(events)),
                     pending=c.scalar(select(func.count()).select_from(jobs).where(jobs.c.attempts < 5)),
                     failed=c.scalar(select(func.count()).select_from(jobs).where(jobs.c.attempts >= 5)),
@@ -828,29 +948,35 @@ def details(key: str, request: Request, who=Depends(user), sid: str=Cookie("")):
     consume_limit("incident_detail", f"{who}:{ip}", RATE_INCIDENT_DETAIL_LIMIT, 60, "/api/incidents/{key}", f"{who}:{ip}")
     with engine.begin() as c:
         case = incident(c, key)
-        trace=uid()
-        for layer,meta_fields in [
-            ("api",dict(method=request.method,status=200,object_id=key)),
-            ("network",dict(protocol="HTTP/"+request.scope["http_version"],
-                            port=request.client.port if request.client else 0,
-                            destination=request.url.hostname or "localhost")),
-            ("host",dict(process_id=os.getpid(),threads=threading.active_count())),
-        ]:
-            enqueue(c,Event(external=uid(),actor=who,kind="access",ip=ip,
-                ts=datetime.now(timezone.utc),target="/incidents/"+key,
-                context=Context(layer=layer,client="sentinel",token_fingerprint=digest(sid),
-                                request_id=trace,**meta_fields)),"console")
+        target_path = "/incidents/" + key
+        recent_view = INCIDENT_VIEW_LOG_COOLDOWN > 0 and c.scalar(select(events.c.id).where(
+            events.c.source == "console", events.c.actor == who, events.c.target == target_path,
+            events.c.ts > now() - INCIDENT_VIEW_LOG_COOLDOWN).limit(1)) is not None
+        if not recent_view:
+            trace = uid()
+            for layer, meta_fields in [
+                ("api", dict(method=request.method, status=200, object_id=key)),
+                ("network", dict(protocol="HTTP/" + request.scope["http_version"],
+                                 port=request.client.port if request.client else 0,
+                                 destination=request.url.hostname or "localhost")),
+                ("host", dict(process_id=os.getpid(), threads=threading.active_count())),
+            ]:
+                enqueue(c, Event(external=uid(), actor=who, kind="access", ip=ip,
+                    ts=datetime.now(timezone.utc), target=target_path,
+                    context=Context(layer=layer, client="sentinel", token_fingerprint=digest(sid),
+                                    request_id=trace, **meta_fields)), "console")
         timeline = select(events).where(events.c.id.in_(case.evidence["event_ids"])).order_by(events.c.ts, events.c.external)
         history = rows(c, select(audit).where(audit.c.target == key).order_by(audit.c.ts).limit(MAX_DASHBOARD_AUDIT)) if who != "viewer" else []
-        return dict(events=rows(c, timeline), history=history)
+        return dict(events=[_redact_event(item, who) for item in rows(c, timeline)], history=history)
 
 @app.get("/api/session")
 def session_detail(request: Request, key: str, who=Depends(user)):
     ip = client_ip(request)
     consume_limit("session", f"{who}:{ip}", RATE_SESSION_LIMIT, 60, "/api/session", f"{who}:{ip}")
     with engine.connect() as c:
-        return rows(c,select(events).where(events.c.session==key)
-                    .order_by(events.c.ts.desc(),events.c.external.desc()).limit(MAX_SESSION_EVENTS))[::-1]
+        items = rows(c, select(events).where(events.c.session == key)
+                     .order_by(events.c.ts.desc(), events.c.external.desc()).limit(MAX_SESSION_EVENTS))[::-1]
+        return [_redact_event(item, who) for item in items]
 
 @app.get("/api/benchmark")
 def benchmark_report(request: Request, who=Depends(user)):
@@ -867,7 +993,7 @@ class Review(BaseModel):
     note: str = Field(min_length=3, max_length=500)
 
 @app.post("/api/incidents/{key}")
-async def review(key: str, request: Request, who=Depends(user)):
+async def review(key: str, request: Request, who=Depends(user_csrf)):
     consume_limit("review", who, RATE_REVIEW_LIMIT, 60, "/api/incidents/{key}", who)
     payload = await read_json_limited(request, MAX_BODY_BYTES_DEFAULT, "/api/incidents/{key}", who)
     try:
@@ -905,7 +1031,7 @@ async def review(key: str, request: Request, who=Depends(user)):
     return {"ok": True}
 
 @app.post("/api/train")
-def candidate(who=Depends(admin)):
+def candidate(who=Depends(admin_csrf)):
     consume_limit("train", who, RATE_TRAIN_LIMIT, RATE_TRAIN_WINDOW, "/api/train", who)
     if not _train_semaphore.acquire(blocking=False):
         _log_rejection("/api/train", "concurrency", who, "busy", 5)
@@ -926,7 +1052,7 @@ def candidate(who=Depends(admin)):
         _train_semaphore.release()
 
 @app.post("/api/models/{key}/{action}")
-def promote(key: str, action: Literal["approve", "rollback"], who=Depends(admin)):
+def promote(key: str, action: Literal["approve", "rollback"], who=Depends(admin_csrf)):
     consume_limit("models", who, RATE_MODELS_LIMIT, 60, "/api/models/{key}/{action}", who)
     with engine.begin() as c:
         lock(c, "registry")

@@ -51,16 +51,19 @@ def check():
             assert c.scalar(sa.select(db.events.c.score)) is not None
         event.update(kind="flow", context={"flow_features":{"fixture":1}})
         assert client.post("/api/events", json=event, headers=headers).status_code == 503
-        response = client.post("/api/login", json={"role":"admin","password":fixtures["ADMIN_PASSWORD"]})
+        pre_csrf = client.get("/api/csrf").json()["csrf"]
+        response = client.post("/api/login", json={"role":"admin","password":fixtures["ADMIN_PASSWORD"]},
+                               headers={"X-CSRF-Token": pre_csrf})
         assert response.status_code == 200 and "secure" in response.headers["set-cookie"].lower()
+        csrf_hdr = {"X-CSRF-Token": response.json()["csrf"]}
         sample=dict(event,external="pc1",actor="host.pc",kind="snapshot",
                     context=dict(layer="host",device="pc",client="sentinel-windows"))
-        assert client.post("/api/windows",json=[event]).status_code==422
+        assert client.post("/api/windows",json=[event],headers=csrf_hdr).status_code==422
         for _ in range(2):
-            assert client.post("/api/windows",json=[sample]).status_code==202
+            assert client.post("/api/windows",json=[sample],headers=csrf_hdr).status_code==202
         assert worker.step()
         assert "no-store" in response.headers["cache-control"]
-        assert client.post("/api/replay", json={}).status_code in (403,404)
+        assert client.post("/api/replay", json={}, headers=csrf_hdr).status_code in (403,404)
         assert client.post("/api/logout", headers={"Sec-Fetch-Site":"cross-site"}).status_code == 403
         detector.deserialize.cache_clear()
         assert worker.step()

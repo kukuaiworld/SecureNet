@@ -52,5 +52,5 @@ async def local_lifespan(app):
 
 if __name__ == "__main__":
     app.router.lifespan_context = local_lifespan
-    uvicorn.run(app, host="127.0.0.1", port=port)
+    uvicorn.run(app, host="127.0.0.1", port=port, server_header=False)
 

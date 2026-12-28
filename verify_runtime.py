@@ -128,19 +128,29 @@ def verify(base_url, wait_seconds=0, skip_auth=False, check_disk=True):
             password = os.getenv("VIEWER_PASSWORD") or env.get("VIEWER_PASSWORD")
             if not password:
                 raise SystemExit("FAIL: VIEWER_PASSWORD missing from environment and .env")
-            login_resp = client.post("/api/login", json={"role": "viewer", "password": password})
+            pre_csrf = client.get("/api/csrf").raise_for_status().json()["csrf"]
+            login_resp = client.post(
+                "/api/login",
+                json={"role": "viewer", "password": password},
+                headers={"X-CSRF-Token": pre_csrf},
+            )
             assert login_resp.status_code == 200, f"Login failed: {login_resp.status_code}"
+            session_csrf = login_resp.json()["csrf"]
             dash_resp = client.get("/api/dashboard")
             assert dash_resp.status_code == 200, f"Dashboard failed: {dash_resp.status_code}"
             dash = dash_resp.json()
             assert dash["worker"] is not None and (dash["clock"] - dash["worker"]) < 16
             assert len(dash["models"]) >= 1
-            logout_resp = client.post("/api/logout")
+            assert "no-store" in dash_resp.headers.get("cache-control", "")
+            assert root_resp.headers.get("x-frame-options") == "DENY"
+            assert root_resp.headers.get("x-content-type-options") == "nosniff"
+            assert "default-src 'none'" in root_resp.headers.get("content-security-policy", "")
+            logout_resp = client.post("/api/logout", headers={"X-CSRF-Token": session_csrf})
             assert logout_resp.status_code == 200, f"Logout failed: {logout_resp.status_code}"
             assert client.get("/api/dashboard").status_code == 401
             print(
-                f"PASS: auth/dashboard/logout verified "
-                f"(db={dash['database']}, events={dash['events']}, incidents={len(dash['incidents'])}, "
+                f"PASS: auth/dashboard/logout + security headers verified "
+                f"(db={dash['database'] or 'redacted'}, events={dash['events']}, incidents={len(dash['incidents'])}, "
                 f"models={len(dash['models'])})"
             )
 

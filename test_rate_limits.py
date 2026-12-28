@@ -55,17 +55,24 @@ def test_login_limits_backoff_recovery_isolation_and_trusted_proxy():
 
             clock = [time.time()]
             with patch.object(api, "now", side_effect=lambda: clock[0]), TestClient(api.app, client=("198.51.100.10", 5000)) as client:
+                def post_login(c, role, pw, headers=None):
+                    pre = c.get("/api/csrf").json()["csrf"]
+                    return c.post("/api/login", json={"role": role, "password": pw},
+                                  headers={"X-CSRF-Token": pre, **(headers or {})})
+                def do_logout(c, login_resp):
+                    c.post("/api/logout", headers={"X-CSRF-Token": login_resp.json()["csrf"]})
+
                 # 1. Normal login succeeds
-                r_ok = client.post("/api/login", json={"role": "viewer", "password": os.environ["VIEWER_PASSWORD"]})
+                r_ok = post_login(client, "viewer", os.environ["VIEWER_PASSWORD"])
                 assert r_ok.status_code == 200
-                client.post("/api/logout")
+                do_logout(client, r_ok)
 
                 # 2. Failed login backoff triggers after 5 failures without calling Argon2 during cooldown
                 for _ in range(5):
-                    r = client.post("/api/login", json={"role": "admin", "password": "bad-password-value"})
+                    r = post_login(client, "admin", "bad-password-value")
                     assert r.status_code == 401
                 with patch.object(api.passwords, "verify", side_effect=AssertionError("Argon2 should not run during backoff")):
-                    r_blk = client.post("/api/login", json={"role": "admin", "password": os.environ["ADMIN_PASSWORD"]})
+                    r_blk = post_login(client, "admin", os.environ["ADMIN_PASSWORD"])
                     assert r_blk.status_code == 429
                     ra = int(r_blk.headers["Retry-After"])
                     assert 1 <= ra <= 300
@@ -74,33 +81,31 @@ def test_login_limits_backoff_recovery_isolation_and_trusted_proxy():
                 # 3. Independent client IP (via trusted proxy) is NOT locked out of shared admin role
                 # Use a second client whose peer is trusted 10.0.0.1 forwarding 203.0.113.77
                 with TestClient(api.app, client=("10.0.0.1", 5001)) as other:
-                    r_other = other.post(
-                        "/api/login",
-                        json={"role": "admin", "password": os.environ["ADMIN_PASSWORD"]},
+                    r_other = post_login(
+                        other, "admin", os.environ["ADMIN_PASSWORD"],
                         headers={"X-Forwarded-For": "192.0.2.99, 203.0.113.77"},
                     )
                     assert r_other.status_code == 200
 
                 # Untrusted client spoofing X-Forwarded-For stays blocked
-                r_spoof = client.post(
-                    "/api/login",
-                    json={"role": "admin", "password": os.environ["ADMIN_PASSWORD"]},
+                r_spoof = post_login(
+                    client, "admin", os.environ["ADMIN_PASSWORD"],
                     headers={"X-Forwarded-For": "203.0.113.88"},
                 )
                 assert r_spoof.status_code == 429
 
                 # 4. Cooldown expires -> legitimate login succeeds and clears failure bucket
                 clock[0] += ra + 1
-                r_rec = client.post("/api/login", json={"role": "admin", "password": os.environ["ADMIN_PASSWORD"]})
+                r_rec = post_login(client, "admin", os.environ["ADMIN_PASSWORD"])
                 assert r_rec.status_code == 200
-                client.post("/api/logout")
+                do_logout(client, r_rec)
 
                 # 5. Per-IP login request cap blocks pre-Argon2 at limit=20
                 clock[0] += 400
                 with patch.object(api.passwords, "verify", return_value=True):
                     for _ in range(20):
-                        assert client.post("/api/login", json={"role": "viewer", "password": "any"}).status_code == 200
-                    r_ip = client.post("/api/login", json={"role": "viewer", "password": "any"})
+                        assert post_login(client, "viewer", "any").status_code == 200
+                    r_ip = post_login(client, "viewer", "any")
                     assert r_ip.status_code == 429
                     assert int(r_ip.headers["Retry-After"]) >= 1
 
@@ -166,7 +171,11 @@ def test_events_windows_dashboard_payload_limits_and_dedup():
                 assert r_big.status_code == 413
 
                 # Windows batch limit and oversized batch rejection
-                client.post("/api/login", json={"role": "admin", "password": os.environ["ADMIN_PASSWORD"]})
+                pre_w = client.get("/api/csrf").json()["csrf"]
+                rl_login = client.post("/api/login", json={"role": "admin", "password": os.environ["ADMIN_PASSWORD"]},
+                                       headers={"X-CSRF-Token": pre_w})
+                assert rl_login.status_code == 200
+                client.headers["X-CSRF-Token"] = rl_login.json()["csrf"]
                 sample = {
                     "external": "win-rl-1",
                     "actor": "host.pc1",
@@ -225,7 +234,11 @@ def test_concurrency_cleanup_bounded_storage_and_db_failure():
             import api, db
 
             with TestClient(api.app) as client:
-                client.post("/api/login", json={"role": "admin", "password": os.environ["ADMIN_PASSWORD"]})
+                pre_c = client.get("/api/csrf").json()["csrf"]
+                rc = client.post("/api/login", json={"role": "admin", "password": os.environ["ADMIN_PASSWORD"]},
+                                 headers={"X-CSRF-Token": pre_c})
+                assert rc.status_code == 200
+                client.headers["X-CSRF-Token"] = rc.json()["csrf"]
 
                 # 1. Concurrent limiter enforcement: exactly 5 succeed out of 15 concurrent requests
                 def hit(_):
