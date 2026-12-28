@@ -63,6 +63,23 @@ artifacts = Table("model_bytes", meta, C("id", ForeignKey("models.id"), primary_
                   C("payload", LargeBinary, nullable=False))
 users = table("users", C("password", String))
 heartbeat = table("worker_health", C("ts", Float))
+rate_limits = Table("rate_limits", meta,
+                    C("id", String, primary_key=True),
+                    C("category", String, index=True, nullable=False),
+                    C("window_start", Float, nullable=False),
+                    C("hits", Integer, nullable=False),
+                    C("blocked_until", Float, nullable=False),
+                    C("expires", Float, index=True, nullable=False))
+rate_events = Table("rate_events", meta,
+                    C("id", String, primary_key=True),
+                    C("ts", Float, index=True, nullable=False),
+                    C("endpoint", String, nullable=False),
+                    C("category", String, nullable=False),
+                    C("client_ref", String, nullable=False),
+                    C("reason", String, nullable=False),
+                    C("retry_after", Integer, nullable=False),
+                    C("count", Integer, nullable=False),
+                    C("expires", Float, index=True, nullable=False))
 
 def log(c, who, action, target, note=""):
     c.execute(audit.insert().values(who=who, action=action, target=target, note=note))

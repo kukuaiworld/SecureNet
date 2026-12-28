@@ -7,8 +7,19 @@ const time=t=>new Date(t*1000).toLocaleString(undefined,{month:'short',day:'nume
 async function api(path,body){
   const response=await fetch('/api/'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
   if(response.status===401 && path!=='login')return null
-  const data=await response.json()
-  if(!response.ok)throw Error(typeof data.detail==='string'?data.detail:'Check the form and try again')
+  let data={}
+  try{data=await response.json()}catch{}
+  if(!response.ok){
+    const rawRetry=Number(response.headers.get('Retry-After'))
+    const retryAfter=Number.isFinite(rawRetry)&&rawRetry>0?Math.min(60,Math.ceil(rawRetry)):0
+    let message=typeof data.detail==='string'?data.detail:'Check the form and try again'
+    if(response.status===429&&retryAfter)message+=' (retry in '+retryAfter+'s)'
+    if(response.status===413)message='Payload too large'
+    const err=Error(message)
+    err.status=response.status
+    err.retryAfter=retryAfter
+    throw err
+  }
   return data
 }
 function Brand(){
@@ -106,8 +117,9 @@ function WindowsLink({visible}){
   useEffect(()=>{
     if(!active)return
     const control=new AbortController()
-    let ack='',timer
+    let ack='',timer,backoff=0
     async function poll(){
+      let wait=5000
       try{
         const response=await fetch('http://127.0.0.1:18761/samples',{
           headers:{'X-Sentinel':'1','X-Ack':ack},signal:control.signal,
@@ -119,12 +131,23 @@ function WindowsLink({visible}){
           const result=await api('windows',batch)
           if(result?.accepted!==batch.length)throw Error()
           ack=batch.map(item=>item.external).join(',')
+          backoff=0
           status('Last upload · '+new Date().toLocaleTimeString())
+        }else{
+          backoff=0
         }
-      }catch{
-        if(!control.signal.aborted)status('Upload interrupted. Check collector, browser permission and admin session.')
+      }catch(e){
+        if(!control.signal.aborted){
+          if(e?.status===429||e?.status===503){
+            wait=Math.min(60000,Math.max((e.retryAfter||0)*1000,5000*(2**Math.min(backoff,4))))+Math.random()*500
+            backoff=Math.min(backoff+1,5)
+            status('Server busy · retrying in '+Math.ceil(wait/1000)+'s')
+          }else{
+            status('Upload interrupted. Check collector, browser permission and admin session.')
+          }
+        }
       }
-      if(!control.signal.aborted)timer=setTimeout(poll,5000)
+      if(!control.signal.aborted)timer=setTimeout(poll,wait)
     }
     poll()
     return ()=>{control.abort();clearTimeout(timer)}
@@ -213,17 +236,46 @@ function App(){
   useEffect(()=>{const key=e=>{if(e.key==='Escape')open(null)};window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key)},[])
   useEffect(()=>{const timer=setTimeout(()=>say(''),3500);return()=>clearTimeout(timer)},[notice])
   const [data,set]=useState(),[page,tab]=useState('Incidents'),[query,search]=useState(''),[status,filter]=useState('all'),[id,open]=useState(),[error,warn]=useState(''),[busy,wait]=useState(false)
+  const retryDelay=React.useRef(2500)
+  const pollAttempt=React.useRef(0)
   async function refresh(){
     const seq=++ticket.current
-    try{const result=await api('dashboard?hours='+hours);if(seq===ticket.current){set(result);lost(false);if(!result)go('Incidents')}}
-    catch(e){if(seq===ticket.current)lost(true)}
+    try{
+      const result=await api('dashboard?hours='+hours)
+      if(seq===ticket.current){
+        retryDelay.current=2500;pollAttempt.current=0
+        set(result);lost(false);if(!result)go('Incidents')
+      }
+    }
+    catch(e){
+      if(seq===ticket.current){
+        if(e?.status===429||e?.status===503){
+          const waitMs=Math.min(60000,Math.max((e.retryAfter||0)*1000,2500*(2**Math.min(pollAttempt.current,4))))+Math.random()*500
+          pollAttempt.current=Math.min(pollAttempt.current+1,5)
+          retryDelay.current=waitMs
+          warn(e.message)
+        }else{
+          lost(true)
+        }
+      }
+    }
   }
   async function run(path,body={},done){
     if(busy)return
     wait(true);warn('')
     try{await api(path,body);done?.();say(path==='replay'?'Demo events queued':path.startsWith('incidents/')?'Review saved':'');await refresh()}catch(e){warn(e.message)}finally{wait(false)}
   }
-  useEffect(()=>{const tick=()=>refresh().catch(e=>warn(e.message));tick();const timer=setInterval(tick,2500);return()=>clearInterval(timer)},[hours])
+  const isSignedOut=data===null
+  useEffect(()=>{
+    if(isSignedOut)return
+    let active=true,timer
+    const loop=async()=>{
+      await refresh()
+      if(active)timer=setTimeout(loop,retryDelay.current)
+    }
+    loop()
+    return()=>{active=false;clearTimeout(timer)}
+  },[hours,isSignedOut])
   const alert=error?<button className="error" onClick={()=>warn('')}>{error}<X/></button>:offline?<button className="error" onClick={refresh}>Connection lost · Retry</button>:notice?<div className="notice">{notice}</div>:null
   if(!data)return <>{alert}{data===null?<Login run={run} busy={busy}/>:<main>Connecting…</main>}</>
   const {incidents,role,models}=data

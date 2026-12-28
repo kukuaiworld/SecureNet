@@ -74,7 +74,7 @@
 
 ## 5. Remaining Security Issues (Out of Scope for Task 03A)
 
-- No application-level rate limiting/backoff on `/api/login` Argon2 CPU cost or `/api/events` throughput (recommended at reverse proxy/WAF edge and/or app layer).
+- ~~No application-level rate limiting/backoff on `/api/login` Argon2 CPU cost or `/api/events` throughput~~ → **Resolved in Task 03B** (see [docs/RATE_LIMITING.md](RATE_LIMITING.md); edge/WAF limits remain recommended for volumetric floods).
 - Shared role identities (`viewer`, `analyst`, `admin`) without individual user accounts, MFA, or password rotation workflow.
 - Local/Compose HTTP mode lacks CSP, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, and `Cache-Control: no-store` headers (applied only when `SECURENET_HOSTED=1`; `nginx.conf` also lacks headers/rate limits/`client_max_body_size`).
 - `GET /api/incidents/{key}` still writes 3 console telemetry rows per view (`process_id`, `threads`, client port, hostname visible to `viewer` via `/api/session` and `stream`).

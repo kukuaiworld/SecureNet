@@ -1,10 +1,14 @@
+import asyncio
 import hashlib
+import hmac
 import ipaddress
 import json
 import logging
+import math
 import os
 import secrets
-from contextlib import asynccontextmanager
+import threading
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from typing import Literal
 from datetime import datetime, timezone
@@ -13,10 +17,12 @@ from fastapi.staticfiles import StaticFiles
 from fastapi import Request
 from pydantic import BaseModel, AwareDatetime, Field, IPvAnyAddress, ConfigDict, TypeAdapter, ValidationError
 from pwdlib import PasswordHash
-from sqlalchemy import select, func, update, delete, inspect, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import select, func, update, delete, inspect, text, case
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from db import (meta, engine, events, jobs, cases, audit, labels, models, users,
-                tokens, lock, now, uid, log, active)
+                tokens, rate_limits, rate_events, lock, now, uid, log, active)
 from detector import train, load, secret
 from db import heartbeat, hosted
 from fastapi.exceptions import RequestValidationError
@@ -122,6 +128,301 @@ if hosted:
 if len(source_key) < 24:
     raise RuntimeError("Source key too short")
 
+def _env_int(name, default, minimum, maximum):
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid integer for {name}") from exc
+    if not minimum <= value <= maximum:
+        raise RuntimeError(f"{name} must be between {minimum} and {maximum}")
+    return value
+
+def _env_float(name, default, minimum, maximum):
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid number for {name}") from exc
+    if not math.isfinite(value) or not minimum <= value <= maximum:
+        raise RuntimeError(f"{name} must be between {minimum} and {maximum}")
+    return value
+
+RATE_HASH_KEY = hashlib.sha256(b"sentinel-rate-limit:" + source_key.encode()).digest()
+RATE_LOGIN_IP_LIMIT = _env_int("RATE_LOGIN_IP_LIMIT", 20, 1, 10000)
+RATE_LOGIN_IP_WINDOW = _env_int("RATE_LOGIN_IP_WINDOW", 60, 1, 3600)
+RATE_LOGIN_FAIL_LIMIT = _env_int("RATE_LOGIN_FAIL_LIMIT", 5, 1, 1000)
+RATE_LOGIN_FAIL_WINDOW = _env_int("RATE_LOGIN_FAIL_WINDOW", 300, 1, 86400)
+RATE_LOGIN_BACKOFF_BASE = _env_int("RATE_LOGIN_BACKOFF_BASE", 15, 1, 600)
+RATE_LOGIN_BACKOFF_MAX = _env_int("RATE_LOGIN_BACKOFF_MAX", 300, 1, 3600)
+if RATE_LOGIN_BACKOFF_MAX < RATE_LOGIN_BACKOFF_BASE:
+    raise RuntimeError("RATE_LOGIN_BACKOFF_MAX must be >= RATE_LOGIN_BACKOFF_BASE")
+RATE_LOGIN_ROLE_FAIL_LIMIT = _env_int("RATE_LOGIN_ROLE_FAIL_LIMIT", 40, 1, 10000)
+RATE_LOGIN_ROLE_BACKOFF_MAX = _env_int("RATE_LOGIN_ROLE_BACKOFF_MAX", 60, 1, 600)
+RATE_EVENTS_LIMIT = _env_int("RATE_EVENTS_LIMIT", 300, 1, 100000)
+RATE_EVENTS_WINDOW = _env_int("RATE_EVENTS_WINDOW", 60, 1, 3600)
+RATE_WINDOWS_LIMIT = _env_int("RATE_WINDOWS_LIMIT", 60, 1, 10000)
+RATE_WINDOWS_WINDOW = _env_int("RATE_WINDOWS_WINDOW", 60, 1, 3600)
+RATE_REPLAY_LIMIT = _env_int("RATE_REPLAY_LIMIT", 5, 1, 1000)
+RATE_TRAIN_LIMIT = _env_int("RATE_TRAIN_LIMIT", 3, 1, 100)
+RATE_TRAIN_WINDOW = _env_int("RATE_TRAIN_WINDOW", 300, 1, 86400)
+RATE_MODELS_LIMIT = _env_int("RATE_MODELS_LIMIT", 10, 1, 1000)
+RATE_REVIEW_LIMIT = _env_int("RATE_REVIEW_LIMIT", 60, 1, 10000)
+RATE_FLAG_LIMIT = _env_int("RATE_FLAG_LIMIT", 10, 1, 1000)
+RATE_DASHBOARD_LIMIT = _env_int("RATE_DASHBOARD_LIMIT", 120, 1, 10000)
+RATE_INCIDENT_DETAIL_LIMIT = _env_int("RATE_INCIDENT_DETAIL_LIMIT", 60, 1, 10000)
+RATE_SESSION_LIMIT = _env_int("RATE_SESSION_LIMIT", 60, 1, 10000)
+RATE_BENCHMARK_LIMIT = _env_int("RATE_BENCHMARK_LIMIT", 30, 1, 10000)
+RATE_CLEANUP_INTERVAL = _env_int("RATE_CLEANUP_INTERVAL_SECONDS", 30, 1, 3600)
+RATE_MAX_BUCKETS = _env_int("RATE_MAX_BUCKETS", 10000, 10, 500000)
+RATE_MAX_REJECTION_ROWS = _env_int("RATE_MAX_REJECTION_ROWS", 1000, 10, 100000)
+RATE_LOG_RETENTION = _env_int("RATE_LOG_RETENTION_SECONDS", 3600, 60, 86400)
+MAX_BODY_BYTES_DEFAULT = _env_int("MAX_BODY_BYTES_DEFAULT", 16384, 256, 1048576)
+MAX_BODY_BYTES_EVENT = _env_int("MAX_BODY_BYTES_EVENT", 32768, 256, 1048576)
+MAX_BODY_BYTES_WINDOWS = _env_int("MAX_BODY_BYTES_WINDOWS", 262144, 512, 4194304)
+REQUEST_BODY_TIMEOUT = _env_float("REQUEST_BODY_TIMEOUT_SECONDS", 5.0, 0.1, 60.0)
+MAX_WINDOWS_BATCH = _env_int("MAX_WINDOWS_BATCH", 20, 1, 50)
+MAX_PENDING_JOBS = _env_int("MAX_PENDING_JOBS", 5000, 10, 1000000)
+MAX_CONCURRENT_LOGIN = _env_int("MAX_CONCURRENT_LOGIN", 4, 1, 64)
+MAX_CONCURRENT_TRAIN = _env_int("MAX_CONCURRENT_TRAIN", 1, 1, 8)
+MAX_DASHBOARD_INCIDENTS = _env_int("MAX_DASHBOARD_INCIDENTS", 500, 10, 2000)
+MAX_DASHBOARD_STREAM = _env_int("MAX_DASHBOARD_STREAM", 100, 10, 1000)
+MAX_DASHBOARD_SESSIONS = _env_int("MAX_DASHBOARD_SESSIONS", 100, 10, 1000)
+MAX_DASHBOARD_AUDIT = _env_int("MAX_DASHBOARD_AUDIT", 100, 10, 1000)
+MAX_DASHBOARD_SENSORS = _env_int("MAX_DASHBOARD_SENSORS", 20, 5, 200)
+MAX_SESSION_EVENTS = _env_int("MAX_SESSION_EVENTS", 500, 10, 2000)
+
+_rl_sqlite_lock = threading.RLock()
+_rl_cleanup_lock = threading.Lock()
+_rl_last_cleanup = 0.0
+_login_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_LOGIN)
+_train_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_TRAIN)
+
+def _anon_ref(namespace, raw):
+    return hmac.new(RATE_HASH_KEY, f"{namespace}:{raw}".encode(), hashlib.sha256).hexdigest()[:12]
+
+def _bucket_id(category, raw_key):
+    return f"{category}:{hmac.new(RATE_HASH_KEY, f'{category}:{raw_key}'.encode(), hashlib.sha256).hexdigest()}"
+
+def _dialect_insert(c, tbl):
+    return pg_insert(tbl) if c.dialect.name == "postgresql" else sqlite_insert(tbl)
+
+def _cleanup_rate_tables(c, stamp, force=False):
+    global _rl_last_cleanup
+    if not force:
+        with _rl_cleanup_lock:
+            if stamp - _rl_last_cleanup < RATE_CLEANUP_INTERVAL:
+                return
+            _rl_last_cleanup = stamp
+    c.execute(delete(rate_limits).where(rate_limits.c.expires <= stamp))
+    c.execute(delete(rate_events).where(rate_events.c.expires <= stamp))
+    rl_count = c.scalar(select(func.count()).select_from(rate_limits)) or 0
+    if rl_count > RATE_MAX_BUCKETS:
+        drop_ids = [r[0] for r in c.execute(
+            select(rate_limits.c.id).order_by(rate_limits.c.expires, rate_limits.c.window_start)
+            .limit(rl_count - RATE_MAX_BUCKETS)).all()]
+        if drop_ids:
+            c.execute(delete(rate_limits).where(rate_limits.c.id.in_(drop_ids)))
+    re_count = c.scalar(select(func.count()).select_from(rate_events)) or 0
+    if re_count > RATE_MAX_REJECTION_ROWS:
+        drop_ids = [r[0] for r in c.execute(
+            select(rate_events.c.id).order_by(rate_events.c.expires, rate_events.c.ts)
+            .limit(re_count - RATE_MAX_REJECTION_ROWS)).all()]
+        if drop_ids:
+            c.execute(delete(rate_events).where(rate_events.c.id.in_(drop_ids)))
+
+def _log_rejection(endpoint, category, raw_ref, reason, retry_after):
+    stamp = now()
+    client_ref = _anon_ref(category, raw_ref)
+    minute = int(stamp // 60)
+    row_id = hashlib.sha256(f"{endpoint}|{category}|{client_ref}|{reason}|{minute}".encode()).hexdigest()
+    logging.warning(
+        "rate_limit endpoint=%s category=%s ref=%s reason=%s retry_after=%s",
+        endpoint, category, client_ref, reason, retry_after,
+    )
+    try:
+        ctx = _rl_sqlite_lock if engine.dialect.name == "sqlite" else nullcontext()
+        with ctx:
+            with engine.begin() as c:
+                stmt = _dialect_insert(c, rate_events).values(
+                    id=row_id, ts=stamp, endpoint=endpoint, category=category,
+                    client_ref=client_ref, reason=reason, retry_after=int(retry_after),
+                    count=1, expires=stamp + RATE_LOG_RETENTION,
+                )
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=[rate_events.c.id],
+                    set_={
+                        "ts": stamp,
+                        "retry_after": int(retry_after),
+                        "count": rate_events.c.count + 1,
+                        "expires": stamp + RATE_LOG_RETENTION,
+                    },
+                )
+                c.execute(stmt)
+                _cleanup_rate_tables(c, stamp)
+    except SQLAlchemyError:
+        pass
+
+def _rl_guard():
+    return _rl_sqlite_lock if engine.dialect.name == "sqlite" else None
+
+def consume_limit(category, raw_key, limit, window, endpoint, raw_ref=None):
+    stamp = now()
+    bucket = _bucket_id(category, raw_key)
+    ref = raw_ref if raw_ref is not None else raw_key
+    try:
+        guard = _rl_guard()
+        if guard is not None:
+            guard.acquire()
+        try:
+            with engine.begin() as c:
+                stmt = _dialect_insert(c, rate_limits).values(
+                    id=bucket, category=category, window_start=stamp,
+                    hits=1, blocked_until=0.0, expires=stamp + window,
+                )
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=[rate_limits.c.id],
+                    set_={
+                        "window_start": case(
+                            (rate_limits.c.expires <= stamp, stamp),
+                            else_=rate_limits.c.window_start,
+                        ),
+                        "hits": case(
+                            (rate_limits.c.expires <= stamp, 1),
+                            (rate_limits.c.hits < limit + 1, rate_limits.c.hits + 1),
+                            else_=rate_limits.c.hits,
+                        ),
+                        "blocked_until": case(
+                            (rate_limits.c.expires <= stamp, 0.0),
+                            else_=rate_limits.c.blocked_until,
+                        ),
+                        "expires": case(
+                            (rate_limits.c.expires <= stamp, stamp + window),
+                            else_=rate_limits.c.expires,
+                        ),
+                    },
+                ).returning(rate_limits.c.hits, rate_limits.c.window_start, rate_limits.c.expires)
+                row = c.execute(stmt).one()
+                _cleanup_rate_tables(c, stamp)
+        finally:
+            if guard is not None:
+                guard.release()
+    except SQLAlchemyError:
+        raise HTTPException(503, "Service temporarily unavailable", headers={"Retry-After": "5"})
+    if row.hits > limit:
+        retry_after = max(1, int(math.ceil(row.expires - stamp)))
+        _log_rejection(endpoint, category, ref, "rate_exceeded", retry_after)
+        raise HTTPException(429, "Too many requests", headers={"Retry-After": str(retry_after)})
+
+def check_backoff(category, raw_key, endpoint, raw_ref=None):
+    stamp = now()
+    bucket = _bucket_id(category, raw_key)
+    ref = raw_ref if raw_ref is not None else raw_key
+    try:
+        with engine.connect() as c:
+            blocked_until = c.scalar(select(rate_limits.c.blocked_until).where(rate_limits.c.id == bucket))
+    except SQLAlchemyError:
+        raise HTTPException(503, "Service temporarily unavailable", headers={"Retry-After": "5"})
+    if blocked_until and blocked_until > stamp:
+        retry_after = max(1, int(math.ceil(blocked_until - stamp)))
+        _log_rejection(endpoint, category, ref, "backoff_active", retry_after)
+        raise HTTPException(429, "Too many requests", headers={"Retry-After": str(retry_after)})
+
+def record_failure(category, raw_key, fail_limit, window, backoff_base, backoff_max):
+    stamp = now()
+    bucket = _bucket_id(category, raw_key)
+    try:
+        guard = _rl_guard()
+        if guard is not None:
+            guard.acquire()
+        try:
+            with engine.begin() as c:
+                stmt = _dialect_insert(c, rate_limits).values(
+                    id=bucket, category=category, window_start=stamp,
+                    hits=1, blocked_until=0.0, expires=stamp + window,
+                )
+                stmt = stmt.on_conflict_do_update(
+                    index_elements=[rate_limits.c.id],
+                    set_={
+                        "window_start": case(
+                            (rate_limits.c.expires <= stamp, stamp),
+                            else_=rate_limits.c.window_start,
+                        ),
+                        "hits": case(
+                            (rate_limits.c.expires <= stamp, 1),
+                            (rate_limits.c.hits < fail_limit + 10, rate_limits.c.hits + 1),
+                            else_=rate_limits.c.hits,
+                        ),
+                        "blocked_until": case(
+                            (rate_limits.c.expires <= stamp, 0.0),
+                            else_=rate_limits.c.blocked_until,
+                        ),
+                        "expires": stamp + window,
+                    },
+                ).returning(rate_limits.c.hits)
+                hits = c.execute(stmt).scalar_one()
+                if hits >= fail_limit:
+                    delay = min(backoff_max, backoff_base * (2 ** min(10, hits - fail_limit)))
+                    until = stamp + delay
+                    c.execute(update(rate_limits).where(rate_limits.c.id == bucket).values(
+                        blocked_until=until, expires=max(stamp + window, until + 1)))
+                _cleanup_rate_tables(c, stamp)
+        finally:
+            if guard is not None:
+                guard.release()
+    except SQLAlchemyError:
+        pass
+
+def clear_limit(category, raw_key):
+    bucket = _bucket_id(category, raw_key)
+    try:
+        guard = _rl_guard()
+        if guard is not None:
+            guard.acquire()
+        try:
+            with engine.begin() as c:
+                c.execute(delete(rate_limits).where(rate_limits.c.id == bucket))
+        finally:
+            if guard is not None:
+                guard.release()
+    except SQLAlchemyError:
+        pass
+
+async def read_json_limited(request: Request, max_bytes: int, endpoint: str, ref: str):
+    cl_header = request.headers.get("content-length")
+    if cl_header:
+        try:
+            if int(cl_header) > max_bytes:
+                _log_rejection(endpoint, "payload", ref, "body_too_large", 0)
+                raise HTTPException(413, "Payload too large")
+        except ValueError:
+            pass
+    chunks = []
+    total = 0
+    try:
+        async def _collect():
+            nonlocal total
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    _log_rejection(endpoint, "payload", ref, "body_too_large", 0)
+                    raise HTTPException(413, "Payload too large")
+                chunks.append(chunk)
+        await asyncio.wait_for(_collect(), timeout=REQUEST_BODY_TIMEOUT)
+    except asyncio.TimeoutError:
+        raise HTTPException(408, "Request timeout")
+    raw = b"".join(chunks)
+    try:
+        return json.loads(raw)
+    except (UnicodeDecodeError, ValueError):
+        raise RequestValidationError([{"loc": ("body",), "msg": "Invalid JSON", "type": "json_invalid"}])
+
 @asynccontextmanager
 async def lifespan(app):
     with engine.begin() as c:
@@ -225,18 +526,42 @@ def health(response: Response, require_worker: bool = False):
     }
 
 @app.post("/api/login")
-def login(data: Login, request: Request, response: Response, sid: str = Cookie("")):
+async def login(request: Request, response: Response, sid: str = Cookie("")):
     ip = client_ip(request)
-    with engine.begin() as c:
-        account = c.execute(select(users).where(users.c.id == data.role)).one()
-        if not passwords.verify(data.password, account.password):
-            logging.warning("Authentication failed for role=%s client_ip=%s", data.role, ip)
+    consume_limit("login_ip", ip, RATE_LOGIN_IP_LIMIT, RATE_LOGIN_IP_WINDOW, "/api/login", ip)
+    payload = await read_json_limited(request, MAX_BODY_BYTES_DEFAULT, "/api/login", ip)
+    try:
+        data = Login.model_validate(payload)
+    except ValidationError as exc:
+        raise RequestValidationError(exc.errors())
+    ip_role = f"{ip}:{data.role}"
+    check_backoff("login_fail", ip_role, "/api/login", ip_role)
+    check_backoff("login_role_fail", data.role, "/api/login", data.role)
+    if not _login_semaphore.acquire(blocking=False):
+        _log_rejection("/api/login", "concurrency", ip, "busy", 2)
+        raise HTTPException(503, "Service temporarily unavailable", headers={"Retry-After": "2"})
+    try:
+        with engine.connect() as c:
+            account = c.execute(select(users).where(users.c.id == data.role)).one()
+            stored_hash = account.password
+        verified = passwords.verify(data.password, stored_hash)
+    finally:
+        _login_semaphore.release()
+    if not verified:
+        record_failure("login_fail", ip_role, RATE_LOGIN_FAIL_LIMIT, RATE_LOGIN_FAIL_WINDOW,
+                       RATE_LOGIN_BACKOFF_BASE, RATE_LOGIN_BACKOFF_MAX)
+        record_failure("login_role_fail", data.role, RATE_LOGIN_ROLE_FAIL_LIMIT, RATE_LOGIN_FAIL_WINDOW,
+                       RATE_LOGIN_BACKOFF_BASE, RATE_LOGIN_ROLE_BACKOFF_MAX)
+        logging.warning("Authentication failed for role=%s client_ip=%s", data.role, ip)
+        with engine.begin() as c:
             recent = c.scalar(select(func.count()).select_from(audit).where(
                 audit.c.action == "login_failed", audit.c.target == ip, audit.c.ts > now() - 60))
             if recent < 20:
                 log(c, data.role, "login_failed", ip, "Invalid credentials")
-            response.status_code = 401
-            return {"detail": "Invalid credentials"}
+        response.status_code = 401
+        return {"detail": "Invalid credentials"}
+    clear_limit("login_fail", ip_role)
+    with engine.begin() as c:
         c.execute(delete(tokens).where(tokens.c.expires <= now()))
         if sid:
             c.execute(delete(tokens).where(tokens.c.id == digest(sid)))
@@ -329,7 +654,7 @@ class Event(BaseModel):
     authorized: bool = True
     sensitive: bool = False
 
-def enqueue(c, data, source):
+def enqueue(c, data, source, enforce_backpressure=False):
     if data.context.flow_features:
         from pathlib import Path
         if hosted or not Path("flow.joblib").exists():
@@ -345,6 +670,17 @@ def enqueue(c, data, source):
     values = data.model_dump()
     values.update(source=source, ts=data.ts.timestamp(), ip=str(data.ip), actor=data.actor.lower(),
                   authorized=int(data.authorized), sensitive=int(data.sensitive))
+    if enforce_backpressure:
+        existing = c.execute(select(events).where(events.c.source == source,
+                                                   events.c.external == data.external)).first()
+        if existing:
+            if any((Context.model_validate(existing.context or {}).model_dump() if k=="context"
+                    else getattr(existing,k)) != v for k,v in values.items()):
+                raise HTTPException(409, "Event ID reused with different data")
+            return {"id": existing.id, "duplicate": True}
+        pending = c.scalar(select(func.count()).select_from(jobs).where(jobs.c.attempts < 5)) or 0
+        if pending >= MAX_PENDING_JOBS:
+            raise HTTPException(503, "Queue temporarily full", headers={"Retry-After": "10"})
     key = uid()
     try:
         with c.begin_nested():
@@ -364,40 +700,51 @@ def enqueue(c, data, source):
 WindowsBatch = TypeAdapter(list[Event])
 
 @app.post("/api/events", status_code=202)
-async def ingest(request: Request, _=Depends(source_auth)):
-    try:
-        payload = await request.json()
-    except ValueError:
-        raise RequestValidationError([{"loc": ("body",), "msg": "Invalid JSON", "type": "json_invalid"}])
+async def ingest(request: Request, x_source_key: str = Header(""), _=Depends(source_auth)):
+    ip = client_ip(request)
+    src_ref = _anon_ref("source", x_source_key)
+    consume_limit("events", f"{src_ref}:{ip}", RATE_EVENTS_LIMIT, RATE_EVENTS_WINDOW, "/api/events", f"{src_ref}:{ip}")
+    payload = await read_json_limited(request, MAX_BODY_BYTES_EVENT, "/api/events", f"{src_ref}:{ip}")
     try:
         data = Event.model_validate(payload)
     except ValidationError as exc:
         raise RequestValidationError(exc.errors())
-    with engine.begin() as c:
-        return enqueue(c, data, "windows" if data.context.client=="sentinel-windows" else "gateway")
+    try:
+        with engine.begin() as c:
+            return enqueue(c, data, "windows" if data.context.client=="sentinel-windows" else "gateway",
+                           enforce_backpressure=True)
+    except HTTPException as exc:
+        if exc.status_code == 503 and exc.detail == "Queue temporarily full":
+            _log_rejection("/api/events", "backpressure", f"{src_ref}:{ip}", "queue_full", 10)
+        raise
 
 @app.post("/api/windows", status_code=202)
 async def windows(request: Request, who=Depends(admin)):
-    try:
-        payload = await request.json()
-    except ValueError:
-        raise RequestValidationError([{"loc": ("body",), "msg": "Invalid JSON", "type": "json_invalid"}])
+    ip = client_ip(request)
+    key = f"{who}:{ip}"
+    consume_limit("windows", key, RATE_WINDOWS_LIMIT, RATE_WINDOWS_WINDOW, "/api/windows", key)
+    payload = await read_json_limited(request, MAX_BODY_BYTES_WINDOWS, "/api/windows", key)
     try:
         batch = WindowsBatch.validate_python(payload)
     except ValidationError as exc:
         raise RequestValidationError(exc.errors())
     layers = {"snapshot":"host","flow":"network","login_failed":"host",
               "privilege_change":"host","defender_alert":"host"}
-    if not 1 <= len(batch) <= 20:
+    if not 1 <= len(batch) <= MAX_WINDOWS_BATCH:
         raise HTTPException(422,"Invalid batch size")
-    with engine.begin() as c:
-        for item in batch:
-            ctx = item.context
-            if (ctx.client != "sentinel-windows" or not ctx.device or
-                    item.actor != "host."+ctx.device or layers.get(item.kind) != ctx.layer
-                    or ctx.flow_features):
-                raise HTTPException(422,"Expected Windows telemetry")
-            enqueue(c,item,"windows")
+    try:
+        with engine.begin() as c:
+            for item in batch:
+                ctx = item.context
+                if (ctx.client != "sentinel-windows" or not ctx.device or
+                        item.actor != "host."+ctx.device or layers.get(item.kind) != ctx.layer
+                        or ctx.flow_features):
+                    raise HTTPException(422,"Expected Windows telemetry")
+                enqueue(c, item, "windows", enforce_backpressure=True)
+    except HTTPException as exc:
+        if exc.status_code == 503 and exc.detail == "Queue temporarily full":
+            _log_rejection("/api/windows", "backpressure", key, "queue_full", 10)
+        raise
     return {"accepted":len(batch)}
 
 def observe(c, actor, kind, path, sid="", ip="127.0.0.1"):
@@ -425,6 +772,7 @@ def replay(c):
 def replay_demo(who=Depends(admin)):
     if not demo:
         raise HTTPException(404)
+    consume_limit("replay", who, RATE_REPLAY_LIMIT, 60, "/api/replay", who)
     with engine.begin() as c:
         replay(c)
         log(c, who, "replay", "demo")
@@ -434,7 +782,9 @@ def rows(c, query):
     return [dict(r) for r in c.execute(query).mappings()]
 
 @app.get("/api/dashboard")
-def dashboard(who=Depends(user), hours: int = 6):
+def dashboard(request: Request, who=Depends(user), hours: int = 6):
+    ip = client_ip(request)
+    consume_limit("dashboard", f"{who}:{ip}", RATE_DASHBOARD_LIMIT, 60, "/api/dashboard", f"{who}:{ip}")
     if hours not in (1, 6, 24):
         raise HTTPException(422, "Choose 1, 6 or 24 hours")
     with engine.connect() as c:
@@ -445,26 +795,26 @@ def dashboard(who=Depends(user), hours: int = 6):
         counts = [0]*24
         for i, n in c.execute(select(bucket, func.count()).where(
                 events.c.ts.between(start, stamp)).group_by(bucket)):
-            counts[min(23, int(i))] = n
+            counts[max(0, min(23, int(i)))] = n
         return dict(role=who, demo=demo, clock=stamp, hours=hours, counts=counts,
                     sensors=rows(c,select(events.c.ts,events.c.kind,events.c.context,events.c.features)
                         .where(events.c.source=="windows",events.c.kind.in_(["flow","snapshot"]))
-                        .order_by(events.c.ts.desc()).limit(20)),
+                        .order_by(events.c.ts.desc()).limit(MAX_DASHBOARD_SENSORS)),
                     sessions=rows(c,select(events.c.session,func.min(events.c.ts).label("start"),
                         func.max(events.c.ts).label("end"),func.count().label("count"),
                         func.max(events.c.score).label("risk")).where(events.c.session.is_not(None))
-                        .group_by(events.c.session).order_by(func.max(events.c.ts).desc()).limit(100)),
-                    worker=c.scalar(select(heartbeat.c.ts)), database=c.dialect.name,
+                        .group_by(events.c.session).order_by(func.max(events.c.ts).desc()).limit(MAX_DASHBOARD_SESSIONS)),
+                    worker=c.scalar(select(heartbeat.c.ts).order_by(heartbeat.c.ts.desc()).limit(1)), database=c.dialect.name,
                     stream=rows(c, select(events.c.id, events.c.actor, events.c.kind, events.c.ts,
                         events.c.score, events.c.source, events.c.target, events.c.ip, events.c.context,events.c.session)
-                        .order_by(events.c.ts.desc()).limit(100)),
+                        .order_by(events.c.ts.desc()).limit(MAX_DASHBOARD_STREAM)),
                     events=c.scalar(select(func.count()).select_from(events)),
                     pending=c.scalar(select(func.count()).select_from(jobs).where(jobs.c.attempts < 5)),
                     failed=c.scalar(select(func.count()).select_from(jobs).where(jobs.c.attempts >= 5)),
-                    incidents=rows(c, select(cases).order_by(cases.c.ts.desc()).limit(500)),
+                    incidents=rows(c, select(cases).order_by(cases.c.ts.desc()).limit(MAX_DASHBOARD_INCIDENTS)),
                     models=rows(c, select(models).order_by(models.c.ts.desc())),
                     labels=c.scalar(select(func.count()).select_from(labels)),
-                    audit=rows(c, select(audit).order_by(audit.c.ts.desc()).limit(100)) if who != "viewer" else [])
+                    audit=rows(c, select(audit).order_by(audit.c.ts.desc()).limit(MAX_DASHBOARD_AUDIT)) if who != "viewer" else [])
 
 def incident(c, key):
     case = c.execute(select(cases).where(cases.c.id == key).with_for_update()).first()
@@ -474,11 +824,11 @@ def incident(c, key):
 
 @app.get("/api/incidents/{key}")
 def details(key: str, request: Request, who=Depends(user), sid: str=Cookie("")):
+    ip = client_ip(request)
+    consume_limit("incident_detail", f"{who}:{ip}", RATE_INCIDENT_DETAIL_LIMIT, 60, "/api/incidents/{key}", f"{who}:{ip}")
     with engine.begin() as c:
         case = incident(c, key)
-        import threading
         trace=uid()
-        ip=client_ip(request)
         for layer,meta_fields in [
             ("api",dict(method=request.method,status=200,object_id=key)),
             ("network",dict(protocol="HTTP/"+request.scope["http_version"],
@@ -491,19 +841,21 @@ def details(key: str, request: Request, who=Depends(user), sid: str=Cookie("")):
                 context=Context(layer=layer,client="sentinel",token_fingerprint=digest(sid),
                                 request_id=trace,**meta_fields)),"console")
         timeline = select(events).where(events.c.id.in_(case.evidence["event_ids"])).order_by(events.c.ts, events.c.external)
-        history = rows(c, select(audit).where(audit.c.target == key).order_by(audit.c.ts)) if who != "viewer" else []
+        history = rows(c, select(audit).where(audit.c.target == key).order_by(audit.c.ts).limit(MAX_DASHBOARD_AUDIT)) if who != "viewer" else []
         return dict(events=rows(c, timeline), history=history)
 
 @app.get("/api/session")
-def session_detail(key: str, who=Depends(user)):
+def session_detail(request: Request, key: str, who=Depends(user)):
+    ip = client_ip(request)
+    consume_limit("session", f"{who}:{ip}", RATE_SESSION_LIMIT, 60, "/api/session", f"{who}:{ip}")
     with engine.connect() as c:
         return rows(c,select(events).where(events.c.session==key)
-                    .order_by(events.c.ts.desc(),events.c.external.desc()).limit(500))[::-1]
+                    .order_by(events.c.ts.desc(),events.c.external.desc()).limit(MAX_SESSION_EVENTS))[::-1]
 
 @app.get("/api/benchmark")
-def benchmark_report(who=Depends(user)):
-    import json
-    from pathlib import Path
+def benchmark_report(request: Request, who=Depends(user)):
+    ip = client_ip(request)
+    consume_limit("benchmark", f"{who}:{ip}", RATE_BENCHMARK_LIMIT, 60, "/api/benchmark", f"{who}:{ip}")
     path=Path("benchmark.json")
     if hosted or not path.exists():
         return {}
@@ -515,7 +867,13 @@ class Review(BaseModel):
     note: str = Field(min_length=3, max_length=500)
 
 @app.post("/api/incidents/{key}")
-def review(key: str, data: Review, who=Depends(user)):
+async def review(key: str, request: Request, who=Depends(user)):
+    consume_limit("review", who, RATE_REVIEW_LIMIT, 60, "/api/incidents/{key}", who)
+    payload = await read_json_limited(request, MAX_BODY_BYTES_DEFAULT, "/api/incidents/{key}", who)
+    try:
+        data = Review.model_validate(payload)
+    except ValidationError as exc:
+        raise RequestValidationError(exc.errors())
     if who == "viewer" and data.action != "flagged":
         raise HTTPException(403, "Analyst required")
     if len(data.note.strip()) < 3:
@@ -530,8 +888,9 @@ def review(key: str, data: Review, who=Depends(user)):
         if data.action=="flagged":
             lock(c,"report:"+who)
             if c.scalar(select(func.count()).select_from(audit).where(audit.c.who==who,
-                    audit.c.action=="flagged",audit.c.ts>now()-60)) >= 10:
-                raise HTTPException(429,"Please wait before submitting more reports")
+                    audit.c.action=="flagged",audit.c.ts>now()-60)) >= RATE_FLAG_LIMIT:
+                _log_rejection("/api/incidents/{key}", "flag", who, "rate_exceeded", 60)
+                raise HTTPException(429,"Please wait before submitting more reports", headers={"Retry-After": "60"})
         updated = c.execute(update(cases).where(
             cases.c.id == key, cases.c.status == case.status).values(status=data.action)).rowcount
         if not updated:
@@ -547,20 +906,28 @@ def review(key: str, data: Review, who=Depends(user)):
 
 @app.post("/api/train")
 def candidate(who=Depends(admin)):
-    with engine.begin() as c:
-        lock(c, "registry")
-        samples = c.execute(select(labels).order_by(labels.c.ts)).all()
-        if len(samples) < 4:
-            raise HTTPException(409, "Confirm at least four incidents first")
-        try:
-            key = train(c, samples)
-        except ValueError as exc:
-            raise HTTPException(409, str(exc))
-        log(c, who, "trained", key)
-    return {"id": key}
+    consume_limit("train", who, RATE_TRAIN_LIMIT, RATE_TRAIN_WINDOW, "/api/train", who)
+    if not _train_semaphore.acquire(blocking=False):
+        _log_rejection("/api/train", "concurrency", who, "busy", 5)
+        raise HTTPException(503, "Service temporarily unavailable", headers={"Retry-After": "5"})
+    try:
+        with engine.begin() as c:
+            lock(c, "registry")
+            samples = c.execute(select(labels).order_by(labels.c.ts)).all()
+            if len(samples) < 4:
+                raise HTTPException(409, "Confirm at least four incidents first")
+            try:
+                key = train(c, samples)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc))
+            log(c, who, "trained", key)
+        return {"id": key}
+    finally:
+        _train_semaphore.release()
 
 @app.post("/api/models/{key}/{action}")
 def promote(key: str, action: Literal["approve", "rollback"], who=Depends(admin)):
+    consume_limit("models", who, RATE_MODELS_LIMIT, 60, "/api/models/{key}/{action}", who)
     with engine.begin() as c:
         lock(c, "registry")
         required = "candidate" if action == "approve" else "retired"

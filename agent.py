@@ -3,6 +3,7 @@ import hashlib
 import sys
 import json
 import os
+import random
 import sqlite3
 import subprocess
 import time
@@ -59,16 +60,36 @@ def logs(channel, codes):
     store.execute("insert or replace into checkpoints values (?,?)",(channel,result["high"]))
     return True
 
+_backoff_step = 0
+
+def _retry_delay(response):
+    global _backoff_step
+    raw = response.headers.get("Retry-After", "")
+    try:
+        header_wait = float(raw)
+    except ValueError:
+        header_wait = 0.0
+    wait = min(60.0, max(header_wait, float(2 ** min(_backoff_step, 5)))) + random.uniform(0.0, 1.0)
+    _backoff_step = min(_backoff_step + 1, 6)
+    return wait
+
 def flush():
+    global _backoff_step
     if bridge:
         store.execute("delete from queue where rowid not in (select rowid from queue order by rowid desc limit 500)")
         store.commit()
-        return
+        return 0.0
     for key,payload in store.execute("select id,payload from queue order by rowid limit 200").fetchall():
         response=client.post("/api/events",json=json.loads(payload))
+        if response.status_code in (429, 503):
+            delay = _retry_delay(response)
+            print("Rate limited or busy; retrying in", round(delay, 1), "s", flush=True)
+            return delay
         response.raise_for_status()
+        _backoff_step = 0
         store.execute("delete from queue where id=?",(key,))
         store.commit()
+    return 0.0
 
 def serve():
     from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -142,8 +163,11 @@ def main():
                  sent=max(0,current.bytes_sent-net.bytes_sent),received=max(0,current.bytes_recv-net.bytes_recv))
             old,net,previous=pids,current,tick
             store.commit()
-            flush()
-            print("Sample queued" if bridge else "Sample delivered",len(peers),"TCP connections",security,defender,flush=True)
+            retry_wait=flush()
+            if retry_wait:
+                time.sleep(max(0.0, retry_wait - 15.0))
+            else:
+                print("Sample queued" if bridge else "Sample delivered",len(peers),"TCP connections",security,defender,flush=True)
         except (OSError,httpx.HTTPError,sqlite3.Error) as exc:
             print(type(exc).__name__,flush=True)
         if bridge:

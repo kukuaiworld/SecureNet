@@ -320,7 +320,15 @@ def test_failed_login_isolation_and_trusted_proxy_ips():
                     assert all(row.target == "198.51.100.5" for row in rows)
             db.engine.dispose()
             """,
-            env_extra=_base_env(Path(tmp), DEMO="0"),
+            env_extra=_base_env(
+                Path(tmp),
+                DEMO="0",
+                # Raise rate limits in this subtest so the 20/min audit flood cap is verified independently.
+                # Default login rate limits (5 fails / 20 IP reqs) are tested strictly in test_rate_limits.py.
+                RATE_LOGIN_IP_LIMIT="50",
+                RATE_LOGIN_FAIL_LIMIT="50",
+                RATE_LOGIN_ROLE_FAIL_LIMIT="100",
+            ),
         )
 
     with tempfile.TemporaryDirectory() as tmp:

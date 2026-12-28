@@ -61,7 +61,9 @@ integration that passes both controls. Never distribute a project-wide
 automation bypass to endpoints or put it in URLs or client code. Restrict
 the console to trusted operators and ingestion to approved senders. Enforce
 request size and rate limits at the edge, especially on /api/login and
-/api/events. Verify sender access through any deployment protection. Review
+/api/events (in addition to the application-level DB-backed rate limits, streaming
+body caps, and concurrency semaphores documented in docs/RATE_LIMITING.md). Verify
+sender access through any deployment protection. Review
 log redaction, retention, dependency vulnerabilities and database recovery.
 The shared role accounts lack MFA and individual attribution. Joblib remains
 executable serialization. Protect the signing key and database write access.

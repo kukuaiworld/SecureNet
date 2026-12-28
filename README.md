@@ -116,7 +116,7 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Where-Object { $_.Ex
 
 ## Verify
 
-Run `.\.venv\Scripts\python.exe -B -m pytest -v -p no:cacheprovider test_system.py test_database_url.py test_runtime.py`, `.\.venv\Scripts\python.exe -B check_hosted.py`, `npm.cmd run build`, and `docker compose config --quiet`. The integration tests use temporary SQLite and synthetic events covering validation, retries, role restrictions, verification, model changes, late arrivals, failed jobs, health/readiness checks, `/api/windows` registration, and legacy schema upgrades.
+Run `.\.venv\Scripts\python.exe -B -m pytest -v -p no:cacheprovider test_system.py test_database_url.py test_runtime.py test_security.py test_rate_limits.py`, `.\.venv\Scripts\python.exe -B check_hosted.py`, `npm.cmd run build`, and `docker compose config --quiet`. The integration tests use temporary SQLite and synthetic events covering validation, retries, role restrictions, verification, model changes, late arrivals, failed jobs, health/readiness checks, `/api/windows` registration, legacy schema upgrades, RBAC/transition security, and rate limiting/resource protection. See [docs/SECURITY_FIXES.md](docs/SECURITY_FIXES.md) and [docs/RATE_LIMITING.md](docs/RATE_LIMITING.md) for endpoint permission matrices, rate-limit defaults, and environment variables (`TRUSTED_PROXIES`, `RATE_*`, `MAX_*`).
 
 To verify a live instance (version match, asset SHA-256 hashes, backend source hash, `/health?require_worker=true`, `POST /api/windows` registration, and login/dashboard/logout):
 
@@ -138,7 +138,7 @@ Testing scripts and non-bridge `agent.py` accept `SENTINEL_URL` (default `http:/
 - Docker Compose / PostgreSQL live concurrency and TLS cannot be verified until Docker Desktop is running.
 - `flow.joblib` and the UNSW-NB15 CSVs are not installed in this checkout (`flow_features` ingestion returns `503`; `verify_flow.py` is blocked).
 - Windows `Security` Event Log polling requires elevated privileges on this host (`UnauthorizedAccessException`); `Defender/Operational` is readable.
-- `npm audit` reports 2 high dev-only vulnerabilities via `jsdom@26.1.0` → `parse5` (production `npm audit --omit=dev` reports 0). See [docs/PROJECT_AUDIT.md](docs/PROJECT_AUDIT.md) for the full Task 01 findings and P0–P3 backlog (auth/rate-limiting, RBAC, UI, and bridge hardening).
+- `npm audit` reports 2 high dev-only vulnerabilities via `jsdom@26.1.0` → `parse5` (production `npm audit --omit=dev` reports 0). See [docs/PROJECT_AUDIT.md](docs/PROJECT_AUDIT.md), [docs/SECURITY_FIXES.md](docs/SECURITY_FIXES.md), and [docs/RATE_LIMITING.md](docs/RATE_LIMITING.md) for full findings and remaining backlog.
 
 The activity chart counts all events in the selected window. Event drill-down filters the latest 100 records. Incident metrics use the latest 500 incidents. A heartbeat older than 16 seconds is marked stale. The heartbeat reports whether at least one worker is polling. These checks do not measure production throughput or model accuracy.
 
