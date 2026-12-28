@@ -79,9 +79,9 @@ function Drawer({row,close,run,role}){
       e.preventDefault();const {action,note}=Object.fromEntries(new FormData(e.target))
       const flag=['suspicious','looks legitimate'].includes(action)
       run('incidents/'+row.id,flag?{action:'flagged',opinion:action,note}:{action,note},close)
-    }}><h3>Review</h3>{role==='viewer'&&row.status==='flagged'?<p>Awaiting analyst review</p>:<>
-    <select name="action" aria-label="Decision">{row.status!=='flagged'&&<><option value="suspicious">Flag · Suspicious</option><option value="looks legitimate">Flag · Looks legitimate</option></>}
-    {role!=='viewer'&&['malicious','benign','inconclusive'].map(v=><option key={v} value={v}>Verify · {v}</option>)}</select>
+    }}><h3>Review</h3>{role==='viewer'&&row.status!=='open'?<p>{row.status==='flagged'?'Awaiting analyst review':'Already triaged by analyst'}</p>:<>
+    <select name="action" aria-label="Decision">{row.status==='open'&&<><option value="suspicious">Flag · Suspicious</option><option value="looks legitimate">Flag · Looks legitimate</option></>}
+    {role!=='viewer'&&['malicious','benign','inconclusive'].filter(v=>v!==row.status).map(v=><option key={v} value={v}>Verify · {v}</option>)}</select>
     <textarea required minLength={3} maxLength={500} name="note" placeholder="Explain your decision"/><small>Confirmed malicious and benign decisions are final.</small><button>Save review</button></>}</form>}
   </aside></div>
 }

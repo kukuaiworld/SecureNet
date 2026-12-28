@@ -1,5 +1,7 @@
 import hashlib
+import ipaddress
 import json
+import logging
 import os
 import secrets
 from contextlib import asynccontextmanager
@@ -9,7 +11,7 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, Depends, HTTPException, Header, Response, Cookie
 from fastapi.staticfiles import StaticFiles
 from fastapi import Request
-from pydantic import BaseModel, AwareDatetime, Field, IPvAnyAddress, ConfigDict
+from pydantic import BaseModel, AwareDatetime, Field, IPvAnyAddress, ConfigDict, TypeAdapter, ValidationError
 from pwdlib import PasswordHash
 from sqlalchemy import select, func, update, delete, inspect, text
 from sqlalchemy.exc import IntegrityError
@@ -23,7 +25,71 @@ from fastapi.responses import JSONResponse
 passwords = PasswordHash.recommended()
 APP_VERSION = "1.0.0"
 WORKER_STALE_SECONDS = 16
+COOKIE_SECURE = hosted or os.getenv("HTTPS") == "1"
 demo = os.getenv("DEMO") == "1"
+
+def _parse_trusted_proxies(raw):
+    nets = []
+    for entry in raw.split(","):
+        item = entry.strip()
+        if not item:
+            continue
+        nets.append(ipaddress.ip_network(item, strict=False))
+    return tuple(nets)
+
+TRUSTED_PROXIES = _parse_trusted_proxies(os.getenv("TRUSTED_PROXIES", ""))
+
+def _valid_ip(value):
+    try:
+        return ipaddress.ip_address(value.strip())
+    except (AttributeError, ValueError):
+        return None
+
+def _is_trusted_proxy(addr):
+    return any(addr in net for net in TRUSTED_PROXIES)
+
+def client_ip(request: Request):
+    peer_raw = request.client.host if request.client else ""
+    peer = _valid_ip(peer_raw)
+    if peer is None:
+        return "127.0.0.1"
+    if _is_trusted_proxy(peer):
+        forwarded = request.headers.get("x-forwarded-for", "")
+        for part in reversed(forwarded.split(",")):
+            candidate_ip = _valid_ip(part)
+            if candidate_ip is None:
+                break
+            if not _is_trusted_proxy(candidate_ip):
+                return str(candidate_ip)
+    return str(peer)
+
+INCIDENT_TRANSITIONS = {
+    "open": {
+        "viewer": frozenset({"flagged"}),
+        "analyst": frozenset({"flagged", "malicious", "benign", "inconclusive"}),
+        "admin": frozenset({"flagged", "malicious", "benign", "inconclusive"}),
+    },
+    "flagged": {
+        "viewer": frozenset(),
+        "analyst": frozenset({"malicious", "benign", "inconclusive"}),
+        "admin": frozenset({"malicious", "benign", "inconclusive"}),
+    },
+    "inconclusive": {
+        "viewer": frozenset(),
+        "analyst": frozenset({"malicious", "benign"}),
+        "admin": frozenset({"malicious", "benign"}),
+    },
+    "malicious": {
+        "viewer": frozenset(),
+        "analyst": frozenset(),
+        "admin": frozenset(),
+    },
+    "benign": {
+        "viewer": frozenset(),
+        "analyst": frozenset(),
+        "admin": frozenset(),
+    },
+}
 
 def _source_digest():
     h = hashlib.sha256()
@@ -159,23 +225,32 @@ def health(response: Response, require_worker: bool = False):
     }
 
 @app.post("/api/login")
-def login(data: Login, response: Response):
+def login(data: Login, request: Request, response: Response, sid: str = Cookie("")):
+    ip = client_ip(request)
     with engine.begin() as c:
         account = c.execute(select(users).where(users.c.id == data.role)).one()
         if not passwords.verify(data.password, account.password):
-            observe(c, data.role, "login_failed", "/login")
+            logging.warning("Authentication failed for role=%s client_ip=%s", data.role, ip)
+            recent = c.scalar(select(func.count()).select_from(audit).where(
+                audit.c.action == "login_failed", audit.c.target == ip, audit.c.ts > now() - 60))
+            if recent < 20:
+                log(c, data.role, "login_failed", ip, "Invalid credentials")
             response.status_code = 401
-            return {"detail":"Invalid credentials"}
-        token = secrets.token_urlsafe(32)
+            return {"detail": "Invalid credentials"}
         c.execute(delete(tokens).where(tokens.c.expires <= now()))
+        if sid:
+            c.execute(delete(tokens).where(tokens.c.id == digest(sid)))
+        token = secrets.token_urlsafe(32)
         c.execute(tokens.insert().values(id=digest(token), who=data.role, expires=now()+28800))
         response.set_cookie("sid", token, httponly=True, samesite="strict", max_age=28800,
-                            secure=hosted or os.getenv("HTTPS") == "1")
-        log(c, data.role, "login", data.role)
-        observe(c, data.role, "login_success", "/login", token)
+                            secure=COOKIE_SECURE)
+        log(c, data.role, "login", data.role, ip)
+        observe(c, data.role, "login_success", "/login", token, ip)
     return {"role": data.role}
 
 def user(sid: str = Cookie("")):
+    if not sid:
+        raise HTTPException(401, "Sign in required")
     with engine.connect() as c:
         who = c.scalar(select(tokens.c.who).where(tokens.c.id == digest(sid), tokens.c.expires > now()))
         if not who:
@@ -187,11 +262,22 @@ def admin(who=Depends(user)):
         raise HTTPException(403, "Administrator required")
     return who
 
+def source_auth(x_source_key: str = Header("")):
+    if not x_source_key or not secrets.compare_digest(x_source_key.encode(), source_key.encode()):
+        raise HTTPException(403, "Unknown source")
+
 @app.post("/api/logout")
-def logout(response: Response, sid: str = Cookie("")):
-    with engine.begin() as c:
-        c.execute(delete(tokens).where(tokens.c.id == digest(sid)))
-    response.delete_cookie("sid")
+def logout(request: Request, response: Response, sid: str = Cookie("")):
+    if sid:
+        token_hash = digest(sid)
+        with engine.begin() as c:
+            who = c.scalar(select(tokens.c.who).where(tokens.c.id == token_hash, tokens.c.expires > now()))
+            c.execute(delete(tokens).where(tokens.c.id == token_hash))
+            if who:
+                ip = client_ip(request)
+                log(c, who, "logout", who, ip)
+                observe(c, who, "logout", "/logout", sid, ip)
+    response.delete_cookie("sid", httponly=True, samesite="strict", secure=COOKIE_SECURE)
     return {"ok": True}
 
 class ProcessCount(BaseModel):
@@ -275,15 +361,31 @@ def enqueue(c, data, source):
         return {"id": existing.id, "duplicate": True}
     return {"id": key, "duplicate": False}
 
+WindowsBatch = TypeAdapter(list[Event])
+
 @app.post("/api/events", status_code=202)
-def ingest(data: Event, x_source_key: str = Header("")):
-    if not secrets.compare_digest(x_source_key.encode(), source_key.encode()):
-        raise HTTPException(403, "Unknown source")
+async def ingest(request: Request, _=Depends(source_auth)):
+    try:
+        payload = await request.json()
+    except ValueError:
+        raise RequestValidationError([{"loc": ("body",), "msg": "Invalid JSON", "type": "json_invalid"}])
+    try:
+        data = Event.model_validate(payload)
+    except ValidationError as exc:
+        raise RequestValidationError(exc.errors())
     with engine.begin() as c:
         return enqueue(c, data, "windows" if data.context.client=="sentinel-windows" else "gateway")
 
 @app.post("/api/windows", status_code=202)
-def windows(batch: list[Event], who=Depends(admin)):
+async def windows(request: Request, who=Depends(admin)):
+    try:
+        payload = await request.json()
+    except ValueError:
+        raise RequestValidationError([{"loc": ("body",), "msg": "Invalid JSON", "type": "json_invalid"}])
+    try:
+        batch = WindowsBatch.validate_python(payload)
+    except ValidationError as exc:
+        raise RequestValidationError(exc.errors())
     layers = {"snapshot":"host","flow":"network","login_failed":"host",
               "privilege_change":"host","defender_alert":"host"}
     if not 1 <= len(batch) <= 20:
@@ -298,9 +400,9 @@ def windows(batch: list[Event], who=Depends(admin)):
             enqueue(c,item,"windows")
     return {"accepted":len(batch)}
 
-def observe(c, actor, kind, path, sid=""):
+def observe(c, actor, kind, path, sid="", ip="127.0.0.1"):
     enqueue(c,Event(external=uid(),actor=actor,ts=datetime.now(timezone.utc),kind=kind,
-        target=path,ip="127.0.0.1",context=Context(layer="application" if path=="/login" else "api",
+        target=path,ip=ip,context=Context(layer="application" if path in ("/login","/logout") else "api",
         client="sentinel",token_fingerprint=digest(sid) if sid else "",
         method="GET" if path.startswith("/incidents") else "POST",
         status=401 if kind=="login_failed" else 200)), "console")
@@ -376,12 +478,7 @@ def details(key: str, request: Request, who=Depends(user), sid: str=Cookie("")):
         case = incident(c, key)
         import threading
         trace=uid()
-        client_ip=request.client.host if request.client else "127.0.0.1"
-        try:
-            from ipaddress import ip_address
-            ip_address(client_ip)
-        except ValueError:
-            client_ip="127.0.0.1"
+        ip=client_ip(request)
         for layer,meta_fields in [
             ("api",dict(method=request.method,status=200,object_id=key)),
             ("network",dict(protocol="HTTP/"+request.scope["http_version"],
@@ -389,13 +486,13 @@ def details(key: str, request: Request, who=Depends(user), sid: str=Cookie("")):
                             destination=request.url.hostname or "localhost")),
             ("host",dict(process_id=os.getpid(),threads=threading.active_count())),
         ]:
-            enqueue(c,Event(external=uid(),actor=who,kind="access",ip=client_ip,
+            enqueue(c,Event(external=uid(),actor=who,kind="access",ip=ip,
                 ts=datetime.now(timezone.utc),target="/incidents/"+key,
                 context=Context(layer=layer,client="sentinel",token_fingerprint=digest(sid),
                                 request_id=trace,**meta_fields)),"console")
         timeline = select(events).where(events.c.id.in_(case.evidence["event_ids"])).order_by(events.c.ts, events.c.external)
-        return dict(events=rows(c, timeline), history=rows(c, select(audit).where(
-            audit.c.target == key).order_by(audit.c.ts)))
+        history = rows(c, select(audit).where(audit.c.target == key).order_by(audit.c.ts)) if who != "viewer" else []
+        return dict(events=rows(c, timeline), history=history)
 
 @app.get("/api/session")
 def session_detail(key: str, who=Depends(user)):
@@ -427,15 +524,25 @@ def review(key: str, data: Review, who=Depends(user)):
         case = incident(c, key)
         if case.status in ("malicious", "benign") or case.status == data.action:
             raise HTTPException(409, "Already reviewed")
+        allowed = INCIDENT_TRANSITIONS.get(case.status, {}).get(who, frozenset())
+        if data.action not in allowed:
+            raise HTTPException(409, "Invalid status transition")
         if data.action=="flagged":
             lock(c,"report:"+who)
             if c.scalar(select(func.count()).select_from(audit).where(audit.c.who==who,
                     audit.c.action=="flagged",audit.c.ts>now()-60)) >= 10:
                 raise HTTPException(429,"Please wait before submitting more reports")
-        c.execute(update(cases).where(cases.c.id == key).values(status=data.action))
-        log(c, who, data.action, key, (data.opinion+" • " if data.action=="flagged" else "")+data.note.strip())
+        updated = c.execute(update(cases).where(
+            cases.c.id == key, cases.c.status == case.status).values(status=data.action)).rowcount
+        if not updated:
+            raise HTTPException(409, "Already reviewed")
         if data.action in ("malicious", "benign"):
-            c.execute(labels.insert().values(incident=key, verdict=data.action, features=case.features))
+            try:
+                with c.begin_nested():
+                    c.execute(labels.insert().values(incident=key, verdict=data.action, features=case.features))
+            except IntegrityError:
+                raise HTTPException(409, "Already reviewed")
+        log(c, who, data.action, key, (data.opinion+" • " if data.action=="flagged" else "")+data.note.strip())
     return {"ok": True}
 
 @app.post("/api/train")
