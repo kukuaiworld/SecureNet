@@ -4,7 +4,27 @@ import uuid
 from sqlalchemy import (create_engine, MetaData, Table, Column as C, String, Float,
                         Integer, JSON, ForeignKey, UniqueConstraint, text, select)
 
-engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True)
+from sqlalchemy import LargeBinary
+from sqlalchemy.engine import make_url
+
+hosted = os.getenv("SECURENET_HOSTED") == "1" or os.getenv("VERCEL") == "1"
+
+def database_url(raw):
+    url = make_url(raw)
+    if not hosted:
+        return url
+    if (url.drivername not in ("postgres", "postgresql", "postgresql+psycopg")
+            or not url.host or url.query.get("sslmode") != "verify-full"
+            or set(url.query) - {"sslmode", "channel_binding"}):
+        raise RuntimeError("Use managed PostgreSQL with verify-full TLS")
+    return url.set(drivername="postgresql+psycopg").update_query_dict({"sslrootcert":"system"})
+
+if hosted and os.getenv("DEMO", "0") != "0":
+    raise RuntimeError("Demo disabled on hosted deployments")
+
+engine = create_engine(database_url(os.environ["DATABASE_URL"]), pool_pre_ping=True,
+                       hide_parameters=True, **(dict(pool_size=2, max_overflow=2, pool_recycle=300, connect_args={
+                           "prepare_threshold": None, "connect_timeout": 10}) if hosted else {}))
 meta = MetaData()
 now = time.time
 
@@ -32,6 +52,8 @@ labels = table("labels", C("incident", ForeignKey("incidents.id"), unique=True),
 models = table("models", C("ts", Float, default=now), C("state", String), C("metrics", JSON),
                C("digest", String))
 tokens = table("tokens", C("who", String), C("expires", Float))
+artifacts = Table("model_bytes", meta, C("id", ForeignKey("models.id"), primary_key=True),
+                  C("payload", LargeBinary, nullable=False))
 users = table("users", C("password", String))
 heartbeat = table("worker_health", C("ts", Float))
 

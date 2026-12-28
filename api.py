@@ -13,12 +13,18 @@ from sqlalchemy import select, func, update, delete, inspect, text
 from sqlalchemy.exc import IntegrityError
 from db import (meta, engine, events, jobs, cases, audit, labels, models, users,
                 tokens, lock, now, uid, log, active)
-from detector import train, load
-from db import heartbeat
+from detector import train, load, secret
+from db import heartbeat, hosted
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 
 passwords = PasswordHash.recommended()
 demo = os.getenv("DEMO") == "1"
 source_key = os.environ["SOURCE_KEY"]
+if hosted:
+    names = ["SOURCE_KEY","MODEL_SIGNING_KEY","VIEWER_PASSWORD","ANALYST_PASSWORD","ADMIN_PASSWORD"]
+    if len({secret(name) for name in names}) != len(names):
+        raise RuntimeError("Hosted secrets must be independent")
 if len(source_key) < 24:
     raise RuntimeError("Source key too short")
 
@@ -30,18 +36,39 @@ async def lifespan(app):
         if 'context' not in {col['name'] for col in inspect(c).get_columns('events')}:
             c.execute(text('ALTER TABLE events ADD COLUMN context JSON'))
         for role in ["viewer", "analyst", "admin"]:
-            if not c.execute(select(users).where(users.c.id == role)).first():
+            existing = c.execute(select(users).where(users.c.id == role)).first()
+            if hosted and existing and not passwords.verify(os.environ[role.upper()+"_PASSWORD"], existing.password):
+                raise RuntimeError("Hosted account configuration mismatch")
+            if not existing:
                 password = os.environ[role.upper()+"_PASSWORD"]
                 if len(password) < 12:
                     raise RuntimeError("Password too short")
                 c.execute(users.insert().values(id=role, password=passwords.hash(password)))
         if not c.execute(select(models)).first():
             train(c, [], initial=True)
+        if hosted:
+            model = active(c)
+            load(model.id, model.digest, c)
         if demo and not c.execute(select(events)).first():
             replay(c)
     yield
 
-app = FastAPI(lifespan=lifespan)
+app = FastAPI(lifespan=lifespan, openapi_url=None if hosted else "/openapi.json")
+
+if hosted:
+    @app.exception_handler(RequestValidationError)
+    async def invalid(request, exc):
+        return JSONResponse({"detail":"Invalid request"}, status_code=422)
+
+    @app.middleware("http")
+    async def protect(request, call_next):
+        if request.method == "POST" and request.headers.get("sec-fetch-site", "same-origin") != "same-origin":
+            return Response(status_code=403)
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "private, no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Content-Security-Policy"] = "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'"
+        return response
 
 class Login(BaseModel):
     role: Literal["viewer", "analyst", "admin"]
@@ -68,7 +95,7 @@ def login(data: Login, response: Response):
         c.execute(delete(tokens).where(tokens.c.expires <= now()))
         c.execute(tokens.insert().values(id=digest(token), who=data.role, expires=now()+28800))
         response.set_cookie("sid", token, httponly=True, samesite="strict", max_age=28800,
-                            secure=os.getenv("HTTPS") == "1")
+                            secure=hosted or os.getenv("HTTPS") == "1")
         log(c, data.role, "login", data.role)
         observe(c, data.role, "login_success", "/login", token)
     return {"role": data.role}
@@ -143,11 +170,11 @@ class Event(BaseModel):
 
 def enqueue(c, data, source):
     if data.context.flow_features:
+        from pathlib import Path
+        if hosted or not Path("flow.joblib").exists():
+            raise HTTPException(503,"Flow model unavailable")
         from benchmark import FIELDS
         from detector import flow_bundle
-        from pathlib import Path
-        if not Path("flow.joblib").exists():
-            raise HTTPException(503,"Flow model unavailable")
         if (data.kind!="flow" or not set(flow_bundle()[3]).issubset(data.context.flow_features)
                 or not set(data.context.flow_features).issubset(FIELDS)
                 or any(not 0<=v<=1e25 for v in data.context.flow_features.values())):
@@ -290,7 +317,7 @@ def benchmark_report(who=Depends(user)):
     import json
     from pathlib import Path
     path=Path("benchmark.json")
-    if not path.exists():
+    if hosted or not path.exists():
         return {}
     return dict(json.loads(path.read_text()),installed=Path("flow.joblib").is_file())
 
@@ -342,8 +369,7 @@ def promote(key: str, action: Literal["approve", "rollback"], who=Depends(admin)
         model = c.execute(select(models).where(models.c.id == key, models.c.state == required)).first()
         if not model:
             raise HTTPException(409, "Invalid transition")
-        load.cache_clear()
-        load(model.id, model.digest)
+        load(model.id, model.digest, c)
         old = active(c)
         c.execute(update(models).where(models.c.id == old.id).values(state="retired"))
         c.execute(update(models).where(models.c.id == key).values(state="active"))

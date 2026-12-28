@@ -1,0 +1,13 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "regions": ["iad1"],
+  "services": {
+    "console": { "runtime": "container", "root": ".", "entrypoint": "Dockerfile.vercel" }
+  },
+  "rewrites": [
+    { "source": "/(.*)", "destination": { "service": "console" } }
+  ],
+  "daemons": {
+    "detector": { "root": ".", "entrypoint": "Dockerfile.worker", "instances": { "iad1": 1 } }
+  }
+}

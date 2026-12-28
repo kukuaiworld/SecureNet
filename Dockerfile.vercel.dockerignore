@@ -1,0 +1,12 @@
+**
+!requirements.txt
+!package.json
+!package-lock.json
+!api.py
+!db.py
+!detector.py
+!web/
+web/**
+!web/app.jsx
+!web/style.css
+!web/index.html

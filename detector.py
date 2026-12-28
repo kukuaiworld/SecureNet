@@ -7,7 +7,18 @@ from pathlib import Path
 
 import joblib
 from sklearn.ensemble import IsolationForest
-from db import models, uid
+import hmac
+from db import models, uid, hosted, artifacts
+
+def secret(name):
+    value = os.environ[name]
+    if (not 32 <= len(value) <= 128 or not value.isascii() or not value.isprintable()
+            or " " in value or len(set(value)) < 14
+            or any(x in value.lower() for x in ("synthetic","demo","example","changeme","change-me","password","replace","default"))):
+        raise RuntimeError("Invalid hosted secret configuration")
+    return value
+
+signing_key = secret("MODEL_SIGNING_KEY").encode() if hosted else None
 
 ROOT = Path(os.getenv("MODEL_DIR", "models"))
 KEYS = ("events", "failures", "addresses", "megabytes", "privileges")
@@ -19,10 +30,24 @@ def anomaly(model, features):
     raw = -model.score_samples([vector(features)])[0]
     return max(0, min(100, round((raw - .42) * 300)))
 
+def checksum(version, data):
+    if hosted:
+        return hmac.digest(signing_key, version.encode() + b"\0" + data, "sha256").hex()
+    return hashlib.sha256(data).hexdigest()
+
+def load(version, digest, c=None):
+    if hosted:
+        data = c.scalar(artifacts.select().with_only_columns(artifacts.c.payload)
+                        .where(artifacts.c.id == version))
+        if data is None:
+            raise RuntimeError("Missing hosted model")
+    else:
+        data = (ROOT / (version + ".joblib")).read_bytes()
+    return deserialize(version, digest, data)
+
 @lru_cache(maxsize=4)
-def load(version, digest):
-    data = (ROOT / (version + ".joblib")).read_bytes()
-    if hashlib.sha256(data).hexdigest() != digest:
+def deserialize(version, digest, data):
+    if not hmac.compare_digest(checksum(version, data), digest):
         raise RuntimeError("Artifact integrity check failed")
     return joblib.load(io.BytesIO(data))
 
@@ -42,17 +67,24 @@ def train(c, rows, initial=False):
         counts[("t" if predicted == actual else "f") + ("p" if predicted else "n")] += 1
     metrics = dict(counts, confirmed_training=len(benign), synthetic_training=len(baseline),
                    holdout=len(rows)-split)
-    ROOT.mkdir(exist_ok=True, parents=True)
     version = uid()
-    path = ROOT / (version + ".joblib")
-    joblib.dump(model, path, compress=3)
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    buffer = io.BytesIO()
+    joblib.dump(model, buffer, compress=3)
+    data = buffer.getvalue()
+    digest = checksum(version, data)
+    if not hosted:
+        ROOT.mkdir(exist_ok=True, parents=True)
+        (ROOT / (version + ".joblib")).write_bytes(data)
     c.execute(models.insert().values(id=version, state="active" if initial else "candidate",
                                      digest=digest, metrics=metrics))
+    if hosted:
+        c.execute(artifacts.insert().values(id=version, payload=data))
     return version
 
 @lru_cache(maxsize=1)
 def flow_bundle():
+    if hosted:
+        raise RuntimeError("Hosted flow model unavailable")
     return joblib.load("flow.joblib")
 
 DEVICE_FIELDS=("connections","ports","destinations","sent","received","new_connections","owners","short_lived")

@@ -17,7 +17,7 @@ def process(c, event_id):
     event = c.execute(select(events).where(events.c.id == event_id)).one()
     lock(c, f"stream:{event.source}:{event.actor}")
     registry = active(c)
-    model = load(registry.id, registry.digest)
+    model = load(registry.id, registry.digest, c)
     rows = c.execute(select(events).where(
         events.c.actor == event.actor, events.c.source == event.source,
         events.c.ts.between(event.ts-3600, event.ts+3600),
@@ -83,7 +83,7 @@ def step():
                 process(c, job.event)
                 c.execute(delete(jobs).where(jobs.c.id == job.id))
         except Exception as exc:
-            logging.exception("Failed job %s", job.id)
+            logging.error("Job failed (%s)", type(exc).__name__)
             c.execute(update(jobs).where(jobs.c.id == job.id).values(
                 attempts=job.attempts+1, error=type(exc).__name__))
             if job.attempts == 4:
@@ -91,7 +91,22 @@ def step():
         return True
 
 if __name__ == "__main__":
-    while True:
-        if not step():
-            time.sleep(.5)
+    import signal
+    from threading import Event
+    from sqlalchemy.exc import SQLAlchemyError
+    from db import hosted
+    stop = Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    while not stop.is_set():
+        try:
+            if hosted:
+                with engine.connect() as c:
+                    model = active(c)
+                    load(model.id, model.digest, c)
+            while not stop.is_set():
+                if not step():
+                    stop.wait(.5)
+        except SQLAlchemyError as exc:
+            logging.warning("Database not ready (%s)", type(exc).__name__)
+            stop.wait(5)
 
