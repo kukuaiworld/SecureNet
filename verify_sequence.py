@@ -1,12 +1,15 @@
 """Synthetic metadata test only. Sends no requests to any third-party application."""
+import os
 import time
 import uuid
 from pathlib import Path
 import httpx
 
 def verify():
-    env=dict(line.split("=",1) for line in Path(".env").read_text().splitlines() if "=" in line)
-    with httpx.Client(base_url="http://127.0.0.1:8080/api/",trust_env=False) as c:
+    env=dict(line.strip().split("=",1) for line in Path(".env").read_text(encoding="utf-8").splitlines()
+             if "=" in line and not line.strip().startswith("#"))
+    base_url=os.getenv("SENTINEL_URL","http://127.0.0.1:8080").rstrip("/")+"/api/"
+    with httpx.Client(base_url=base_url,trust_env=False) as c:
         c.post("login",json=dict(role="viewer",password=env["VIEWER_PASSWORD"])).raise_for_status()
         try:
             assert c.get("dashboard").json()["demo"]

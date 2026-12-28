@@ -1,4 +1,5 @@
-"""Explicit demo-only check through nginx. Creates a synthetic reviewed incident."""
+"""Explicit demo-only check against SENTINEL_URL (default http://127.0.0.1:8080). Creates a synthetic reviewed incident."""
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -9,9 +10,11 @@ import httpx
 
 
 def main():
-    env = dict(line.split("=", 1) for line in Path(".env").read_text().splitlines()
-               if "=" in line and not line.startswith("#"))
-    with httpx.Client(base_url="http://127.0.0.1:8080/api/", trust_env=False) as client:
+    env = dict(line.strip().split("=", 1) for line in Path(".env").read_text(encoding="utf-8").splitlines()
+               if "=" in line and not line.strip().startswith("#"))
+    base_url = os.getenv("SENTINEL_URL", "http://127.0.0.1:8080").rstrip("/") + "/api/"
+    expected_db = os.getenv("SENTINEL_EXPECT_DB", "postgresql")
+    with httpx.Client(base_url=base_url, trust_env=False) as client:
         def login(role):
             client.post("login", json={"role": role, "password": env[role.upper()+"_PASSWORD"]}).raise_for_status()
 
@@ -20,7 +23,7 @@ def main():
 
         login("viewer")
         before = status()
-        assert before["demo"] and before["database"] == "postgresql"
+        assert before["demo"] and before["database"] == expected_db
         actor = "test." + uuid4().hex[:8]
         key = {"X-Source-Key": env["SOURCE_KEY"]}
         start = time.monotonic()

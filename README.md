@@ -40,18 +40,32 @@ The roles are **viewer**, **analyst**, and **admin**. Choose one in the login fo
 
 ## Native demo on Windows
 
-If this workspace already has .python, dist and .env, simply run `.\.python\python.exe local.py` and open [localhost](http://127.0.0.1:8000). Stop with Ctrl+C. The portable interpreter and generated output are local, ignored files. On a fresh checkout use Python 3.12 and Node 22+.
+Recommended repeatable startup (verifies `.env`, `.venv`, `psutil`, builds `dist/` if missing/stale, avoids duplicate port listeners, and runs `verify_runtime.py`):
+
+```powershell
+.\start-local.ps1 -Background
+```
+
+To safely restart only this repository's `local.py` process (for example after pulling new code):
+
+```powershell
+.\start-local.ps1 -Restart -Background
+```
+
+To run in the foreground (Ctrl+C to stop), omit `-Background`. On a fresh checkout install both runtime and Windows agent requirements into `.venv` (Python 3.11+ locally; Docker/Vercel images pin Python 3.12) and build the UI with Node 22+:
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt -r requirements-agent.txt
 npm.cmd ci
 npm.cmd run build
 if (!(Test-Path .env)) { node setup.mjs }
-.\.venv\Scripts\python.exe local.py
+.\start-local.ps1
 ```
 
-The native demo uses sentinel.db (SQLite), models/ and one background thread. Run a single instance. Use Compose for concurrent workers and row locking. The two installations do not share databases.
+If this workspace already has `.venv` (created via `uv`), use `uv pip install --python .venv\Scripts\python.exe -r requirements.txt -r requirements-agent.txt`. Both `start-monitor.cmd` and `start-cloud-monitor.cmd` prefer `.venv\Scripts\python.exe`, falling back to `.python\python.exe` and `python`.
+
+`local.py` reads optional `API_PORT` (default `8000`), uses `sentinel.db` (SQLite), `models/`, and one background thread. Run a single instance. Use Compose for concurrent workers and row locking. The two installations do not share databases.
 
 ## Try the complete flow
 
@@ -102,11 +116,29 @@ Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Where-Object { $_.Ex
 
 ## Verify
 
-Run `python -m pytest -q` using the configured interpreter, `npm run build` and `docker compose config --quiet`. The integration test uses temporary SQLite and synthetic events. It covers validation, retries, role restrictions, verification, model changes, late arrivals and failed jobs. The local Docker stack was also verified with PostgreSQL 17, FastAPI, a Python worker and nginx.
+Run `.\.venv\Scripts\python.exe -B -m pytest -v -p no:cacheprovider test_system.py test_database_url.py test_runtime.py`, `.\.venv\Scripts\python.exe -B check_hosted.py`, `npm.cmd run build`, and `docker compose config --quiet`. The integration tests use temporary SQLite and synthetic events covering validation, retries, role restrictions, verification, model changes, late arrivals, failed jobs, health/readiness checks, `/api/windows` registration, and legacy schema upgrades.
 
-With Compose running in demo mode and dependencies installed, run `python smoke_live.py` from the project directory. This submits five concurrent requests including one duplicate, verifies detection and saves an inconclusive synthetic review. Run it without other simultaneous ingestion to make timing easier to interpret. It leaves the synthetic records in PostgreSQL.
+To verify a live instance (version match, asset SHA-256 hashes, backend source hash, `/health?require_worker=true`, `POST /api/windows` registration, and login/dashboard/logout):
 
-Run `npm ci`, `npm run build` and `node smoke_ui.mjs` to exercise the built React client in jsdom against the live nginx API. The viewer test checks login, time ranges, chart navigation, risk filtering, evidence and logout.
+```powershell
+.\.venv\Scripts\python.exe verify_runtime.py --url http://127.0.0.1:8000
+```
+
+Testing scripts and non-bridge `agent.py` accept `SENTINEL_URL` (default `http://127.0.0.1:8080` for Compose/nginx; set `SENTINEL_URL=http://127.0.0.1:8000` for native `local.py`):
+
+- `$env:SENTINEL_URL='http://127.0.0.1:8000'; node smoke_ui.mjs` — exercises the built React client in jsdom against the live API and verifies `<meta name="sentinel-version">`.
+- `.\.venv\Scripts\python.exe smoke_live.py` — concurrent ingestion, deduplication, worker scoring, and review isolation (defaults to `SENTINEL_EXPECT_DB=postgresql`; requires Compose/PostgreSQL in demo mode).
+- `.\.venv\Scripts\python.exe -X utf8 verify_sequence.py` — sends a synthetic 4-layer sequence fixture (leaves a `fixture.` incident).
+
+`GET /health` returns HTTP `200` when database connectivity and the active model integrity check succeed, and HTTP `503` otherwise (avoiding Docker Compose startup deadlocks before the worker posts its first heartbeat). Pass `?require_worker=true` to also require a fresh worker heartbeat (<16s). Hosted mode returns minimal boolean status fields only.
+
+### Known baseline limitations
+
+- Local `.venv` uses Python 3.11.15 while container images (`Dockerfile`, `Dockerfile.vercel`, `Dockerfile.worker`) pin Python 3.12.
+- Docker Compose / PostgreSQL live concurrency and TLS cannot be verified until Docker Desktop is running.
+- `flow.joblib` and the UNSW-NB15 CSVs are not installed in this checkout (`flow_features` ingestion returns `503`; `verify_flow.py` is blocked).
+- Windows `Security` Event Log polling requires elevated privileges on this host (`UnauthorizedAccessException`); `Defender/Operational` is readable.
+- `npm audit` reports 2 high dev-only vulnerabilities via `jsdom@26.1.0` → `parse5` (production `npm audit --omit=dev` reports 0). See [docs/PROJECT_AUDIT.md](docs/PROJECT_AUDIT.md) for the full Task 01 findings and P0–P3 backlog (auth/rate-limiting, RBAC, UI, and bridge hardening).
 
 The activity chart counts all events in the selected window. Event drill-down filters the latest 100 records. Incident metrics use the latest 500 incidents. A heartbeat older than 16 seconds is marked stale. The heartbeat reports whether at least one worker is polling. These checks do not measure production throughput or model accuracy.
 

@@ -15,13 +15,15 @@ from collections import Counter
 ROOT = Path(__file__).resolve().parent
 bridge = "--bridge" in sys.argv
 if not bridge:
-    env = dict(line.split("=",1) for line in (ROOT/".env").read_text().splitlines() if "=" in line)
+    env = dict(line.strip().split("=",1) for line in (ROOT/".env").read_text(encoding="utf-8").splitlines()
+               if "=" in line and not line.strip().startswith("#"))
 device = hashlib.sha256(os.environ["COMPUTERNAME"].encode()).hexdigest()[:12]
 store = sqlite3.connect(":memory:" if bridge else ROOT/"agent.db")
 store.execute("create table if not exists queue(id text primary key, payload text)")
 store.execute("create table if not exists checkpoints(channel text primary key, record integer)")
 if not bridge:
-    client = httpx.Client(base_url="http://127.0.0.1:8080",headers={"X-Source-Key":env["SOURCE_KEY"]},trust_env=False,timeout=4)
+    client = httpx.Client(base_url=os.getenv("SENTINEL_URL","http://127.0.0.1:8080").rstrip("/"),
+                          headers={"X-Source-Key":env["SOURCE_KEY"]},trust_env=False,timeout=4)
 
 def emit(kind, layer, title, external=None, stamp=None, **fields):
     body = dict(kind=kind, actor="host."+device, ip="127.0.0.1", target=title,

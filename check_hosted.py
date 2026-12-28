@@ -30,7 +30,11 @@ def check():
     ca = Path("/etc/ssl/certs/ca-certificates.crt")
     assert db.database_url(os.environ["DATABASE_URL"]).query["sslrootcert"] == (str(ca) if ca.is_file() else "system")
     with TestClient(api.app, base_url="https://test.invalid") as client:
-        assert client.get("/health").json() == {"ok": True}
+        r_health = client.get("/health")
+        assert r_health.status_code == 200
+        h = r_health.json()
+        assert h == {"ok": True, "database": {"ok": True}, "model": {"ok": True}, "worker": {"ok": False}}
+        assert client.get("/health?require_worker=true").status_code == 503
         for path in ("/", "/app.js", "/app.css"):
             assert client.get(path).text == "fixture"
         assert client.get("/db.py").status_code == 404
@@ -60,12 +64,16 @@ def check():
         assert client.post("/api/logout", headers={"Sec-Fetch-Site":"cross-site"}).status_code == 403
         detector.deserialize.cache_clear()
         assert worker.step()
+        assert client.get("/health?require_worker=true").json()["worker"]["ok"] is True
         with engine.begin() as c:
             assert not c.scalar(sa.select(sa.func.count()).select_from(db.jobs))
             model = db.active(c)
             c.execute(db.artifacts.update().values(payload=b"corrupt"))
             with pytest.raises(RuntimeError, match="integrity"):
                 detector.load(model.id, model.digest, c)
+        r_bad = client.get("/health")
+        assert r_bad.status_code == 503
+        assert r_bad.json()["ok"] is False and r_bad.json()["model"]["ok"] is False
     print("Hosted checks passed")
 
 

@@ -67,8 +67,9 @@ The shared role accounts lack MFA and individual attribution. Joblib remains
 executable serialization. Protect the signing key and database write access.
 
 Confirm effective function placement and clear conflicting daemon scaling
-overrides. Request /health to initialize the API and database. This checks the active
-registry, not worker liveness. Verify a recent worker timestamp on the
+overrides. Request /health to initialize the API and database. This checks database
+connectivity, active model integrity, and reports minimal boolean worker liveness
+(append ?require_worker=true to return 503 when the worker heartbeat is stale). Verify a recent worker timestamp on the
 authenticated dashboard, submit a synthetic event, confirm scoring, and test
 approval and rollback across cold restarts. Monitor failed jobs and stale
 heartbeats. The optional UNSW flow bundle and benchmark are excluded. Requests

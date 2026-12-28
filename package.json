@@ -1,9 +1,10 @@
 {
+  "version": "1.0.0",
   "allowScripts": {
     "esbuild@0.28.2": true
   },
   "scripts": {
-    "build": "esbuild web/app.jsx --bundle --minify --outfile=dist/app.js && node -e \"require('fs').copyFileSync('web/index.html','dist/index.html')\""
+    "build": "esbuild web/app.jsx --bundle --minify --outfile=dist/app.js && node -e \"const fs=require('fs'),c=require('crypto'),q=String.fromCharCode(34),v=require('./package.json').version,h=p=>c.createHash('sha256').update(fs.readFileSync(p)).digest('hex');fs.writeFileSync('dist/index.html',fs.readFileSync('web/index.html','utf8').replace('</head>','<meta name='+q+'sentinel-version'+q+' content='+q+v+q+'></head>'));fs.writeFileSync('dist/version.json',JSON.stringify({version:v,assets:{'app.js':h('dist/app.js'),'app.css':h('dist/app.css'),'index.html':h('dist/index.html')}},null,2)+String.fromCharCode(10))\""
   },
   "dependencies": {
     "esbuild": "0.28.2",

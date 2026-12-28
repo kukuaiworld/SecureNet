@@ -13,5 +13,6 @@ models/
 agent.lock
 agent-bridge.lock
 agent*.log
+local-server*.log
 UNSW_NB15_*-set.csv
 flow.joblib

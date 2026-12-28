@@ -1,7 +1,9 @@
 import hashlib
+import json
 import os
 import secrets
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Literal
 from datetime import datetime, timezone
 from fastapi import FastAPI, Depends, HTTPException, Header, Response, Cookie
@@ -19,7 +21,33 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 passwords = PasswordHash.recommended()
+APP_VERSION = "1.0.0"
+WORKER_STALE_SECONDS = 16
 demo = os.getenv("DEMO") == "1"
+
+def _source_digest():
+    h = hashlib.sha256()
+    root = Path(__file__).resolve().parent
+    for name in ("api.py", "db.py", "detector.py", "worker.py"):
+        path = root / name
+        if path.is_file():
+            h.update(name.encode())
+            h.update(b"\0")
+            h.update(path.read_bytes())
+            h.update(b"\0")
+    return h.hexdigest()
+
+SOURCE_SHA256 = None if hosted else _source_digest()
+
+def _frontend_info():
+    path = Path("dist/version.json")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {"version": data.get("version"), "assets": data.get("assets") or {}}
+    except (OSError, ValueError):
+        pass
+    return {"version": None, "assets": {}}
 source_key = os.environ["SOURCE_KEY"]
 if hosted:
     names = ["SOURCE_KEY","MODEL_SIGNING_KEY","VIEWER_PASSWORD","ANALYST_PASSWORD","ADMIN_PASSWORD"]
@@ -78,10 +106,57 @@ def digest(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 @app.get("/health")
-def health():
-    with engine.connect() as c:
-        active(c)
-    return {"ok": True}
+def health(response: Response, require_worker: bool = False):
+    stamp = now()
+    db_ok = False
+    dialect = None
+    model_ok = False
+    model_info = {}
+    worker_ok = False
+    worker_age = None
+    try:
+        with engine.connect() as c:
+            c.execute(text("SELECT 1"))
+            db_ok = True
+            dialect = c.dialect.name
+            try:
+                model = active(c)
+                load(model.id, model.digest, c)
+                model_ok = True
+                model_info = {"id": model.id, "state": model.state}
+            except Exception as exc:
+                model_info = {"error": type(exc).__name__}
+            try:
+                worker_ts = c.scalar(select(heartbeat.c.ts).order_by(heartbeat.c.ts.desc()).limit(1))
+                if worker_ts is not None:
+                    worker_age = round(max(0.0, stamp - worker_ts), 2)
+                    worker_ok = (stamp - worker_ts) < WORKER_STALE_SECONDS
+            except Exception:
+                worker_ok = False
+    except Exception:
+        db_ok = False
+    ok = db_ok and model_ok and (not require_worker or worker_ok)
+    if not ok:
+        response.status_code = 503
+    if hosted:
+        return {
+            "ok": ok,
+            "database": {"ok": db_ok},
+            "model": {"ok": model_ok},
+            "worker": {"ok": worker_ok},
+        }
+    ui = _frontend_info()
+    return {
+        "ok": ok,
+        "version": APP_VERSION,
+        "frontend_version": ui["version"],
+        "version_match": ui["version"] == APP_VERSION,
+        "frontend_assets": ui["assets"],
+        "source_sha256": SOURCE_SHA256,
+        "database": {"ok": db_ok, "dialect": dialect},
+        "model": {"ok": model_ok, **model_info},
+        "worker": {"ok": worker_ok, "age_seconds": worker_age, "stale_after_seconds": WORKER_STALE_SECONDS},
+    }
 
 @app.post("/api/login")
 def login(data: Login, response: Response):

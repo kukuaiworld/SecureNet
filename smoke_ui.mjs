@@ -3,8 +3,15 @@ import {readFileSync} from 'node:fs'
 import {setTimeout as delay} from 'node:timers/promises'
 import assert from 'node:assert/strict'
 
-const url='http://127.0.0.1:8080/'
-const {window:w}=new JSDOM(readFileSync('dist/index.html','utf8'),{url,runScripts:'outside-only'})
+const rawUrl = process.env.SENTINEL_URL || 'http://127.0.0.1:8080/'
+const parsedUrl = new URL(rawUrl)
+if (!['http:', 'https:'].includes(parsedUrl.protocol)) throw Error('Invalid SENTINEL_URL protocol')
+const url = parsedUrl.href.endsWith('/') ? parsedUrl.href : parsedUrl.href + '/'
+const expectedVersion = JSON.parse(readFileSync('package.json','utf8')).version
+const indexHtml = readFileSync('dist/index.html','utf8')
+const {window:w}=new JSDOM(indexHtml,{url,runScripts:'outside-only'})
+const metaVersion = w.document.querySelector('meta[name="sentinel-version"]')?.getAttribute('content')
+assert.equal(metaVersion, expectedVersion, 'dist/index.html version mismatch')
 const get=selector=>w.document.querySelector(selector)
 async function until(check){
   for(let i=0;i<100;i++){
