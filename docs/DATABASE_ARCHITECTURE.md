@@ -55,12 +55,9 @@ Verified live against PostgreSQL `17.12` (and matching SQLite `sentinel.db`):
 
 *Note on timestamp & JSON types:* timestamps use IEEE 754 `double precision` Unix epochs; structured payloads (`context`, `features`, `evidence`, `metrics`) use PostgreSQL `json` (not `jsonb`).
 
-### Observed Indexing Gaps (Deferred to Future Migration Task)
-- `jobs.created` (used in `ORDER BY jobs.created LIMIT 1` by every worker poll)
-- `incidents.ts` (`ORDER BY incidents.ts DESC LIMIT 500`)
-- `audit.ts` (`ORDER BY audit.ts DESC`)
-- `models.state` (`WHERE state = 'active'`)
-- `tokens.expires` (expired token cleanup)
+### Schema Revision & Index Status (Updated Task 04B)
+- Schema is version-controlled via Alembic (`0001_baseline` → `0002_indexes`, 15 application tables + `alembic_version`).
+- 9 justified indexes (`ix_jobs_pending_created`, `ix_incidents_ts`, `ix_audit_ts`, `ix_audit_target_ts`, `ix_audit_action_ts`, `ix_tokens_expires`, `ix_events_source_actor_ts`, `ix_events_windows_sensors_ts`, `ix_events_session_ts_ext`) are applied and redundant `ix_events_session` was dropped. See [docs/DATABASE_OPTIMIZATION.md](DATABASE_OPTIMIZATION.md).
 
 ---
 
@@ -68,7 +65,11 @@ Verified live against PostgreSQL `17.12` (and matching SQLite `sentinel.db`):
 
 - **Hosted (`SECURENET_HOSTED=1` / `VERCEL=1`):** requires managed PostgreSQL with `sslmode=verify-full` (auto-upgrades Neon pooled hosts), `pool_size=2`, `max_overflow=2`, `pool_recycle=300`, `prepare_threshold=None`, `connect_timeout=10`, `pool_pre_ping=True`, `hide_parameters=True`.
 - **Self-hosted PostgreSQL (`compose.yaml`):** `pool_pre_ping=True`, `hide_parameters=True`, configurable via `DB_POOL_SIZE` (default `5`), `DB_MAX_OVERFLOW` (`10`), `DB_POOL_RECYCLE` (`300`), and `DB_CONNECT_TIMEOUT` (`10`).
-- **Least-privilege runtime role (`db-init/01-least-privilege.sh`):** when `APP_DB_USER` and `APP_DB_PASSWORD` are supplied on fresh DB initialization, Compose creates a non-superuser role (`LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT`) with `CONNECT`, `USAGE, CREATE` on schema `public`, and default DML privileges. Verified live as `sentinel_app` (`super=False, createdb=False, createrole=False`). Without `APP_DB_PASSWORD`, Compose falls back to `ids` for backwards compatibility with existing `.env` files.
+- **Least-privilege 3-role separation (`db-init/01-least-privilege.sh`, `compose.yaml`):**
+  - `ids` initializes the database and runs `REVOKE CREATE ON SCHEMA public FROM PUBLIC`.
+  - `MIGRATE_DB_USER` (`sentinel_migrate`, `NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT`) owns the schema and executes the one-shot `migrate` service (`python migrate.py upgrade`, `restart: "no"`).
+  - `APP_DB_USER` (`sentinel_app`, `NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT`) has `CREATE` on `public` revoked, DML-only privileges on the 15 application tables, and **`SELECT`-only** access on `alembic_version`. Verified live in Task 04B: `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, and `UPDATE`/`DELETE`/`INSERT` on `alembic_version` all fail with `InsufficientPrivilege`. `api` and `worker` receive no `MIGRATE_DB_PASSWORD` or `DB_PASSWORD`, and start with `AUTO_MIGRATE=0`.
+  - See [docs/DATABASE_MIGRATIONS.md](DATABASE_MIGRATIONS.md) for migration CLI commands, backup/recovery, and hosted pre-deploy steps.
 
 ---
 
@@ -79,4 +80,4 @@ Verified live against PostgreSQL `17.12` (and matching SQLite `sentinel.db`):
 3. **Stream Serialization:** `process()` acquires `pg_advisory_xact_lock(hashtext('stream:{source}:{actor}'))` before reading the ±3600s event window and scoring, ensuring deterministic ordering, late-arrival recomputation, and single incident creation (`UNIQUE (session)` + `FOR UPDATE`) even when shuffled events for the same actor run across multiple workers.
 4. **Failure Isolation & Rollback:** Each job runs in `c.begin_nested()`. On exception, the nested savepoint rolls back, `attempts` increments, `error` records only the exception class name, and at `attempts == 5` the job stays retained as failed with an `audit` entry (`action='failed'`).
 5. **Defensive Context Handling:** Task 04A guarded `(row.context or {}).get(...)` in `worker.py` to prevent `AttributeError` on rows with `NULL` `context`.
-6. **Aggregate Heartbeat Limitation:** `worker_health` maintains **one row** (`id='worker'`) overwritten by all workers (protected by advisory lock `'heartbeat'`). It indicates aggregate availability (at least one worker polled within 16s), not individual replica health.
+6. **Individual Worker Heartbeats (Updated Task 04A.1):** `worker_health` maintains one row per replica (`id = WORKER_ID`) updated via atomic upsert, tracking stale/recovered/pruned states (`WORKER_STALE_SECONDS=16`, `WORKER_PRUNE_SECONDS=3600`). See [docs/WORKER_RELIABILITY.md](WORKER_RELIABILITY.md).

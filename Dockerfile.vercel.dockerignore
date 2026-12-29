@@ -5,6 +5,10 @@
 !api.py
 !db.py
 !detector.py
+!migrate.py
+!alembic.ini
+!migrations/
+!migrations/**
 !web/
 web/**
 !web/app.jsx

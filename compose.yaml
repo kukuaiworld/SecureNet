@@ -10,6 +10,7 @@ x-service: &service
     DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
     DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
     DB_POOL_RECYCLE: ${DB_POOL_RECYCLE:-300}
+    AUTO_MIGRATE: "0"
 services:
   frontend:
     build:
@@ -32,6 +33,8 @@ services:
       POSTGRES_DB: ids
       POSTGRES_USER: ids
       POSTGRES_PASSWORD: ${DB_PASSWORD}
+      MIGRATE_DB_USER: ${MIGRATE_DB_USER:-}
+      MIGRATE_DB_PASSWORD: ${MIGRATE_DB_PASSWORD:-}
       APP_DB_USER: ${APP_DB_USER:-}
       APP_DB_PASSWORD: ${APP_DB_PASSWORD:-}
     volumes:
@@ -42,6 +45,19 @@ services:
       test: ["CMD", "pg_isready", "-U", "ids", "-d", "ids"]
       interval: 3s
       retries: 30
+  migrate:
+    build: .
+    restart: "no"
+    security_opt: ["no-new-privileges:true"]
+    command: python migrate.py upgrade
+    environment:
+      DATABASE_URL: postgresql+psycopg://${MIGRATE_DB_USER:-ids}:${MIGRATE_DB_PASSWORD:-${DB_PASSWORD:?run node setup.mjs}}@db/ids
+      DB_CONNECT_TIMEOUT: ${DB_CONNECT_TIMEOUT:-10}
+      APP_DB_USER: ${APP_DB_USER:-}
+    networks: [internal]
+    depends_on:
+      db:
+        condition: service_healthy
   api:
     <<: *service
     environment:
@@ -59,8 +75,8 @@ services:
     ports: ["127.0.0.1:${API_PORT:-8000}:8000"]
     networks: [frontend, internal]
     depends_on:
-      db:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 5s

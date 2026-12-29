@@ -538,11 +538,15 @@ async def read_json_limited(request: Request, max_bytes: int, endpoint: str, ref
 
 @asynccontextmanager
 async def lifespan(app):
+    import migrate
+    auto_migrate = os.getenv("AUTO_MIGRATE", "1" if engine.dialect.name == "sqlite" else "0") == "1"
+    if auto_migrate:
+        migrate.upgrade_database(engine)
+    else:
+        with engine.connect() as conn:
+            migrate.validate_schema(conn, require_head=True)
     with engine.begin() as c:
         lock(c, "setup")
-        meta.create_all(c)
-        if 'context' not in {col['name'] for col in inspect(c).get_columns('events')}:
-            c.execute(text('ALTER TABLE events ADD COLUMN context JSON'))
         for role in ["viewer", "analyst", "admin"]:
             existing = c.execute(select(users).where(users.c.id == role)).first()
             if hosted and existing and not passwords.verify(os.environ[role.upper()+"_PASSWORD"], existing.password):
@@ -601,10 +605,33 @@ class Login(BaseModel):
 def digest(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
+_schema_cache = {"ts": 0.0, "ok": False, "revision": None, "pending": None}
+_schema_cache_lock = threading.Lock()
+SCHEMA_CACHE_TTL = 15.0
+
+def _cached_schema_status(c, stamp):
+    with _schema_cache_lock:
+        if _schema_cache["ts"] and (stamp - _schema_cache["ts"]) < SCHEMA_CACHE_TTL:
+            return dict(_schema_cache)
+    import migrate
+    try:
+        current = migrate.get_current_revision(c)
+        head = migrate.get_head_revision()
+        pending = len(migrate.get_pending_revisions(c))
+        info = {"ts": stamp, "ok": current == head, "revision": current, "pending": pending}
+    except Exception:
+        info = {"ts": stamp, "ok": False, "revision": None, "pending": None}
+    with _schema_cache_lock:
+        _schema_cache.update(info)
+    return info
+
 @app.get("/health")
 def health(response: Response, require_worker: bool = False):
     stamp = now()
     db_ok = False
+    schema_ok = False
+    schema_rev = None
+    schema_pending = None
     dialect = None
     model_ok = False
     model_info = {}
@@ -616,8 +643,12 @@ def health(response: Response, require_worker: bool = False):
     try:
         with engine.connect() as c:
             c.execute(text("SELECT 1"))
-            db_ok = True
             dialect = c.dialect.name
+            sinfo = _cached_schema_status(c, stamp)
+            schema_ok = bool(sinfo["ok"])
+            schema_rev = sinfo["revision"]
+            schema_pending = sinfo["pending"]
+            db_ok = schema_ok
             try:
                 model = active(c)
                 load(model.id, model.digest, c)
@@ -668,7 +699,10 @@ def health(response: Response, require_worker: bool = False):
         "version_match": ui["version"] == APP_VERSION,
         "frontend_assets": ui["assets"],
         "source_sha256": SOURCE_SHA256,
-        "database": {"ok": db_ok, "dialect": dialect},
+        "database": {
+            "ok": db_ok,
+            "dialect": dialect,
+        },
         "model": {"ok": model_ok, **model_info},
         "worker": {
             "ok": worker_ok,
@@ -1271,6 +1305,10 @@ def dashboard(request: Request, who=Depends(user), sid: str = Cookie(""), hours:
         active_w = sum(1 for r in hb_rows if (stamp - r.ts) < WORKER_STALE_SECONDS)
         stale_w = len(hb_rows) - active_w
         worker_summary = {"active": active_w, "stale": stale_w}
+        job_counts = c.execute(select(
+            func.coalesce(func.sum(case((jobs.c.attempts < 5, 1), else_=0)), 0),
+            func.coalesce(func.sum(case((jobs.c.attempts >= 5, 1), else_=0)), 0),
+        ).select_from(jobs)).one()
         return dict(role=who, csrf=_session_csrf(sid), demo=demo, clock=stamp, hours=hours, counts=counts,
                     sensors=rows(c,select(events.c.ts,events.c.kind,events.c.context,events.c.features)
                         .where(events.c.source=="windows",events.c.kind.in_(["flow","snapshot"]))
@@ -1284,8 +1322,8 @@ def dashboard(request: Request, who=Depends(user), sid: str = Cookie(""), hours:
                     database=c.dialect.name if who != "viewer" else None,
                     stream=stream,
                     events=c.scalar(select(func.count()).select_from(events)),
-                    pending=c.scalar(select(func.count()).select_from(jobs).where(jobs.c.attempts < 5)),
-                    failed=c.scalar(select(func.count()).select_from(jobs).where(jobs.c.attempts >= 5)),
+                    pending=int(job_counts[0]),
+                    failed=int(job_counts[1]),
                     incidents=rows(c, select(cases).order_by(cases.c.ts.desc()).limit(MAX_DASHBOARD_INCIDENTS)),
                     models=rows(c, select(models).order_by(models.c.ts.desc())),
                     labels=c.scalar(select(func.count()).select_from(labels)),
@@ -1332,6 +1370,52 @@ def session_detail(request: Request, key: str, who=Depends(user)):
         items = rows(c, select(events).where(events.c.session == key)
                      .order_by(events.c.ts.desc(), events.c.external.desc()).limit(MAX_SESSION_EVENTS))[::-1]
         return [_redact_event(item, who) for item in items]
+
+@app.get("/api/admin/db-health")
+def admin_db_health(who=Depends(admin)):
+    import migrate
+    stamp = now()
+    with engine.connect() as c:
+        current_rev = migrate.get_current_revision(c)
+        head_rev = migrate.get_head_revision()
+        try:
+            pending_revs = migrate.get_pending_revisions(c)
+        except migrate.SchemaValidationError:
+            pending_revs = []
+        try:
+            migrate.validate_schema(c, require_head=True)
+            schema_ok = True
+        except migrate.SchemaValidationError:
+            schema_ok = False
+        job_counts = c.execute(select(
+            func.coalesce(func.sum(case((jobs.c.attempts < 5, 1), else_=0)), 0),
+            func.coalesce(func.sum(case((jobs.c.attempts >= 5, 1), else_=0)), 0),
+        ).select_from(jobs)).one()
+        hb_rows = c.execute(select(heartbeat.c.id, heartbeat.c.ts).order_by(heartbeat.c.ts.desc()).limit(20)).all()
+        active_w = sum(1 for r in hb_rows if (stamp - r.ts) < WORKER_STALE_SECONDS)
+        stale_w = len(hb_rows) - active_w
+        table_counts = {
+            tbl: c.scalar(select(func.count()).select_from(meta.tables[tbl]))
+            for tbl in ("events", "jobs", "incidents", "audit", "labels", "models", "devices", "delivery_receipts")
+        }
+        return {
+            "dialect": c.dialect.name,
+            "schema_ok": schema_ok,
+            "revision": current_rev,
+            "head": head_rev,
+            "pending_migrations": pending_revs,
+            "jobs": {"pending": int(job_counts[0]), "failed": int(job_counts[1])},
+            "workers": {
+                "active": active_w,
+                "stale": stale_w,
+                "instances": [
+                    {"id": r.id, "status": "online" if (stamp - r.ts) < WORKER_STALE_SECONDS else "stale",
+                     "age_seconds": round(max(0.0, stamp - r.ts), 2)}
+                    for r in hb_rows
+                ],
+            },
+            "table_counts": table_counts,
+        }
 
 @app.get("/api/benchmark")
 def benchmark_report(request: Request, who=Depends(user)):

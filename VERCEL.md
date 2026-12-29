@@ -29,9 +29,16 @@ project before opening traffic. Ordinary preview deployments do not run daemons.
   deployment variables as daemon build arguments. Neither Dockerfile declares
   secret ARGs. Review build changes and restrict project and build access.
 - Use a fresh, dedicated managed PostgreSQL database near compute with backups,
-  a publicly trusted TLS certificate and a dedicated non-superuser role.
-  Grant CONNECT, schema USAGE and CREATE, and ownership of its application
-  tables for startup DDL and normal reads and writes. Set DATABASE_URL to
+  a publicly trusted TLS certificate, and **separate migration and runtime roles**
+  (neither superuser):
+  - **Migration role (pre-deploy only):** grant `CONNECT`, schema `USAGE` and `CREATE`,
+    and ownership of application tables and `alembic_version`. Run `python migrate.py upgrade`
+    once before rolling out new web/worker containers (see `docs/DATABASE_MIGRATIONS.md`).
+  - **Runtime role (web container + worker daemon):** grant `CONNECT`, schema `USAGE`
+    (no `CREATE`), `SELECT, INSERT, UPDATE, DELETE` on application tables, and `SELECT`
+    only on `alembic_version`. Keep `AUTO_MIGRATE=0` so replicas fail fast instead of
+    racing DDL.
+  Set DATABASE_URL to
   a provider connection URI using postgresql:// with sslmode=verify-full.
   The only other supported query option is channel_binding. Use a pooled
   endpoint supporting transactions, advisory transaction locks and SKIP LOCKED.

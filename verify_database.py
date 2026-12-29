@@ -1,4 +1,4 @@
-"""Live PostgreSQL schema, constraint, privilege, and latency verification (Task 04A)."""
+"""Live PostgreSQL schema, revision, constraint, index, privilege, and latency verification (Task 04A/04B)."""
 import os
 import sys
 import time
@@ -10,8 +10,19 @@ EXPECTED_TABLES = {
     "devices", "device_pairings", "delivery_receipts",
 }
 
+EXPECTED_INDEXES = {
+    "jobs": {"ix_jobs_pending_created"},
+    "incidents": {"ix_incidents_ts"},
+    "audit": {"ix_audit_ts", "ix_audit_target_ts", "ix_audit_action_ts"},
+    "tokens": {"ix_tokens_expires"},
+    "events": {"ix_events_actor", "ix_events_ts", "ix_events_source_actor_ts",
+               "ix_events_windows_sensors_ts", "ix_events_session_ts_ext"},
+}
+
 
 def verify_database(db_url):
+    os.environ.setdefault("DATABASE_URL", db_url)
+    import migrate
     engine = create_engine(db_url, pool_pre_ping=True, hide_parameters=True, connect_args={"connect_timeout": 10})
     try:
         with engine.connect() as c:
@@ -23,6 +34,13 @@ def verify_database(db_url):
             missing = sorted(EXPECTED_TABLES - tables)
             if missing:
                 raise SystemExit(f"Missing expected tables: {missing}")
+
+            schema_rev = migrate.get_current_revision(c)
+            head_rev = migrate.get_head_revision()
+            pending_revs = migrate.get_pending_revisions(c)
+            assert schema_rev == head_rev and not pending_revs, (
+                f"Schema revision mismatch: current={schema_rev} head={head_rev} pending={pending_revs}"
+            )
 
             counts = {}
             pk_info = {}
@@ -46,9 +64,14 @@ def verify_database(db_url):
             assert ["incident"] in fk_info["labels"]
             assert ["id"] in fk_info["model_bytes"]
             assert ["device_id"] in fk_info["delivery_receipts"]
+            for tbl, req_idx in EXPECTED_INDEXES.items():
+                missing_idx = sorted(req_idx - set(idx_info[tbl]))
+                assert not missing_idx, f"Table {tbl} missing expected indexes: {missing_idx}"
+            assert "ix_events_session" not in idx_info["events"], "Redundant ix_events_session still present"
 
             role = c.execute(text(
-                "SELECT current_user, r.rolsuper, r.rolcreatedb, r.rolcreaterole "
+                "SELECT current_user, r.rolsuper, r.rolcreatedb, r.rolcreaterole, "
+                "has_schema_privilege(current_user, 'public', 'CREATE') "
                 "FROM pg_roles r WHERE r.rolname = current_user"
             )).one()
             conns = c.execute(text(
@@ -74,8 +97,8 @@ def verify_database(db_url):
                 times.sort()
                 latencies[name] = {"p50_ms": round(times[4], 3), "p95_ms": round(times[9], 3)}
 
-            print(f"PASS: PostgreSQL {ver} | tables={len(tables)} | active_models={active_models} | hb_rows={len(hb_rows)}")
-            print(f"ROLE: user={role[0]} super={role[1]} createdb={role[2]} createrole={role[3]} | active_conns={conns}")
+            print(f"PASS: PostgreSQL {ver} | tables={len(tables)} | revision={schema_rev} | pending_migrations={len(pending_revs)} | active_models={active_models} | hb_rows={len(hb_rows)}")
+            print(f"ROLE: user={role[0]} super={role[1]} createdb={role[2]} createrole={role[3]} public_create={role[4]} | active_conns={conns}")
             print(f"JOBS: pending={pending} failed={failed}")
             print(f"COUNTS: {counts}")
             print(f"SQL_LATENCY: {latencies}")

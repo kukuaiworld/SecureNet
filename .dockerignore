@@ -2,6 +2,9 @@
 !requirements.txt
 !nginx.conf
 !*.py
+!alembic.ini
+!migrations/
+!migrations/**
 !package*.json
 !web/
 !web/**

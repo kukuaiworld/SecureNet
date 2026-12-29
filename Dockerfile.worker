@@ -3,7 +3,8 @@ WORKDIR /app
 COPY requirements.txt .
 ENV PATH="/opt/venv/bin:$PATH"
 RUN python -m venv /opt/venv && /opt/venv/bin/python -m pip install --no-cache-dir -r requirements.txt
-COPY worker.py db.py detector.py ./
+COPY worker.py db.py detector.py migrate.py alembic.ini ./
+COPY migrations ./migrations
 RUN test -s /etc/ssl/certs/ca-certificates.crt
 ENV SECURENET_HOSTED=1 SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 USER 10001

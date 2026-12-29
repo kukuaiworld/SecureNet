@@ -131,6 +131,7 @@ def test_legacy_sqlite_schema_adds_model_bytes_preserving_rows():
                 shutil.copy2(item, model_dir / item.name)
             with closing(sqlite3.connect(db_file)) as con:
                 con.execute("DROP TABLE IF EXISTS model_bytes")
+                con.execute("DROP TABLE IF EXISTS alembic_version")
                 con.commit()
                 before_tables = sorted(
                     r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()

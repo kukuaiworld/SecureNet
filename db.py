@@ -3,7 +3,7 @@ import re
 import time
 import uuid
 from sqlalchemy import (create_engine, MetaData, Table, Column as C, String, Float,
-                        Integer, JSON, ForeignKey, UniqueConstraint, text, select)
+                        Integer, JSON, ForeignKey, UniqueConstraint, Index, text, select)
 
 from sqlalchemy import LargeBinary
 from sqlalchemy.engine import make_url
@@ -59,7 +59,7 @@ events = table("events", C("source", String), C("external", String), C("actor", 
                C("context", JSON),
                C("ts", Float, index=True), C("kind", String), C("ip", String), C("size", Integer),
                C("target", String), C("authorized", Integer), C("sensitive", Integer),
-               C("session", String, index=True), C("features", JSON), C("score", Integer), C("version", String),
+               C("session", String), C("features", JSON), C("score", Integer), C("version", String),
                UniqueConstraint("source", "external"))
 jobs = table("jobs", C("event", ForeignKey("events.id"), unique=True), C("created", Float, default=now),
              C("attempts", Integer, default=0), C("error", String))
@@ -128,6 +128,20 @@ delivery_receipts = Table("delivery_receipts", meta,
                           C("duplicate_count", Integer, nullable=False),
                           C("failed_count", Integer, nullable=False),
                           C("status", String, nullable=False))
+
+# Query-plan-verified indexes matching Alembic revision 0002_indexes.
+Index("ix_jobs_pending_created", jobs.c.created,
+      postgresql_where=text("attempts < 5"), sqlite_where=text("attempts < 5"))
+Index("ix_incidents_ts", cases.c.ts)
+Index("ix_audit_ts", audit.c.ts)
+Index("ix_audit_target_ts", audit.c.target, audit.c.ts)
+Index("ix_audit_action_ts", audit.c.action, audit.c.ts)
+Index("ix_tokens_expires", tokens.c.expires)
+Index("ix_events_source_actor_ts", events.c.source, events.c.actor, events.c.ts, events.c.external)
+Index("ix_events_windows_sensors_ts", events.c.ts,
+      postgresql_where=text("source = 'windows' AND kind IN ('flow', 'snapshot')"),
+      sqlite_where=text("source = 'windows' AND kind IN ('flow', 'snapshot')"))
+Index("ix_events_session_ts_ext", events.c.session, events.c.ts, events.c.external)
 
 def log(c, who, action, target, note=""):
     c.execute(audit.insert().values(who=who, action=action, target=target, note=note))
