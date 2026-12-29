@@ -89,7 +89,8 @@ function Drawer({row,close,run,role}){
   useEffect(()=>{let mounted=true;api('incidents/'+row.id).then(x=>mounted&&set(x)).catch(e=>set({error:e.message}));return()=>{mounted=false}},[row.id,row.ts,row.status,row.score])
   return <div className="shade" onClick={close}><aside onClick={e=>e.stopPropagation()}>
     <button className="quiet right" onClick={close} aria-label="Close"><X/></button><small>INCIDENT / {row.id.slice(0,8)}</small>
-    <h2>{row.title}</h2><p>{row.actor} · {row.source} · Risk {row.score}/100</p>
+    <h2>{row.title} {row.evidence?.synthetic&&<span className="flagged">Synthetic</span>}</h2><p>{row.actor} · {row.source} · Risk {row.score}/100</p>
+    {row.evidence?.synthetic&&<small>Synthetic event fixture — excluded from ML training labels.</small>}
     <p>{row.score>=90?'High':row.score>=75?'Elevated':'Moderate'} severity · Correlation {row.evidence.link_basis||row.evidence.confidence||'actor + time'} · {row.evidence.layers?.join(' + ')}</p>
     {Object.entries(row.evidence.deviations||{}).map(([k,v])=><article key={k}><b>{k}</b>{Object.entries(v).map(([field,value])=>field+' '+value).join(' · ')}</article>)}
     <h3>Evidence</h3>{Object.entries(row.evidence.signals).map(([k,v])=><div className="line" key={k}>{k}<b>{v}</b></div>)}
@@ -351,17 +352,22 @@ function WindowsBridge({role,data,visible}){
         setBridgeStatus(st)
         const pendingIds=batch.map(item=>item.external)
         try{
+          const telStatus={
+            pending_count:st.pending_count||0,
+            retry_count:st.retry_count||0,
+            failed_count:st.failed_count||0,
+            queue_capacity:st.queue_capacity||0,
+            security_log:Boolean(st.security_log),
+            defender_log:Boolean(st.defender_log),
+          }
+          if(st.channel_status&&Object.keys(st.channel_status).length)telStatus.channel_status=st.channel_status
+          if(typeof st.in_event_log_readers==='boolean')telStatus.in_event_log_readers=st.in_event_log_readers
+          if(st.last_collection_ts)telStatus.last_collection_ts=st.last_collection_ts
+          if(st.collected_events!=null)telStatus.collected_events=st.collected_events
           const uploaded=await api('windows',{
             device_id:connectedId,
             bridge_token:bridgeToken,
-            status:{
-              pending_count:st.pending_count||0,
-              retry_count:st.retry_count||0,
-              failed_count:st.failed_count||0,
-              queue_capacity:st.queue_capacity||0,
-              security_log:Boolean(st.security_log),
-              defender_log:Boolean(st.defender_log),
-            },
+            status:telStatus,
             events:batch,
           })
           if(uploaded&&uploaded.receipt){
@@ -414,31 +420,45 @@ function WindowsBridge({role,data,visible}){
   const util=capacity>0?Math.round((pending/capacity)*100)+'%':'—'
   const secLog=bridgeStatus?.security_log??primary?.security_log
   const dfdLog=bridgeStatus?.defender_log??primary?.defender_log
+  const chStatus=bridgeStatus?.channel_status||primary?.channel_status||{}
+  const covAvail=['security','defender','system','application'].filter(k=>['AVAILABLE','NO_MATCHING_EVENTS'].includes(chStatus[k])).length
+  const covPct=Object.keys(chStatus).length?Math.round((covAvail/4)*100):0
+  const collTs=bridgeStatus?.last_collection_ts??primary?.last_collection_ts
+  const collectedCnt=bridgeStatus?.collected_events??primary?.collected_events??0
   const hb=bridgeStatus?.last_heartbeat_ts??primary?.last_seen_ts
   const syncTs=bridgeStatus?.last_sync_ts??primary?.last_sync_ts
   const paired=bridgeStatus?.paired??(primary?.status==='paired')
+  const guidance=admin?(info.permission_guidance||[]):[]
+  const chBadge=k=>{const v=chStatus[k]||(k==='security'&&secLog?'AVAILABLE':k==='defender'&&dfdLog?'AVAILABLE':'UNKNOWN');return v}
 
   return <section>
-    <div className="line"><h2>Windows device bridge</h2>
+    <div className="line"><h2>Windows Security Monitoring &amp; Bridge</h2>
       <div className="health">
         <small className={connState==='Connected'?'live':'down'}>{bridgeToken?connState:(primary?.session_active?'Session active (other tab)':'Disconnected')}</small>
         <small>{paired?'Paired':'Not paired'}</small>
+        <small>{covAvail}/4 channels ({covPct}%)</small>
       </div>
     </div>
     <div className="metrics">
       <div><small>Authorized device</small><strong>{primary?primary.id:'None'}</strong></div>
       <div><small>Bridge availability</small><strong>{bridgeToken?'Reachable':'Not connected'}</strong></div>
+      <div><small>Monitoring coverage</small><strong>{covAvail} / 4 ({covPct}%)</strong></div>
+      <div><small>Last collection</small><strong>{collTs?time(collTs):'—'}</strong></div>
       <div><small>Last heartbeat</small><strong>{hb?time(hb):'—'}</strong></div>
       <div><small>Last sync</small><strong>{syncTs?time(syncTs):'—'}</strong></div>
+      <div><small>Collected events</small><strong>{collectedCnt}</strong></div>
       <div><small>Pending events</small><strong>{pending}</strong></div>
       <div><small>Retry count</small><strong>{bridgeStatus?.retry_count??primary?.retry_count??0}</strong></div>
       <div><small>Failed deliveries</small><strong>{bridgeStatus?.failed_count??primary?.failed_count??0}</strong></div>
       <div><small>Queue utilization</small><strong>{capacity?pending+' / '+capacity+' ('+util+')':'—'}</strong></div>
-      <div><small>Security log</small><strong>{secLog?'Available':'Unavailable'}</strong></div>
-      <div><small>Defender log</small><strong>{dfdLog?'Available':'Unavailable'}</strong></div>
+      <div><small>Security channel</small><strong>{chBadge('security')}</strong></div>
+      <div><small>Defender channel</small><strong>{chBadge('defender')}</strong></div>
+      <div><small>System channel</small><strong>{chBadge('system')}</strong></div>
+      <div><small>Application channel</small><strong>{chBadge('application')}</strong></div>
       <div><small>Browser permission</small><strong>{permStatus}</strong></div>
       {role!=='viewer'&&(bridgeStatus?.receipt_key_fingerprint||info.receipt_key_fingerprint)&&<div><small>Receipt key fingerprint</small><strong>{bridgeStatus?.receipt_key_fingerprint||info.receipt_key_fingerprint}</strong></div>}
     </div>
+    {guidance.length>0&&<div style={{marginTop:14}}><h3>Administrator permission guidance</h3>{guidance.map((g,i)=><article key={i}><b>{g.channel} · {g.status}</b><p>{g.summary} {g.action}</p>{g.admin_command_example&&<small><code>{g.admin_command_example}</code></small>}</article>)}</div>}
     {!bridgeToken&&paired&&<p>Bridge session is inactive in this tab (refreshing or closing a tab clears the in-memory session token). Click Reconnect and enter a fresh single-use approval code from the agent console to resume live sync.</p>}
     {permStatus==='denied'&&<p className="down">Browser Local Network Access is denied. Open site settings in Chrome or Edge, allow Local Network Access for {location.origin}, and reload this page.</p>}
     {message&&<p>{message}</p>}
@@ -631,7 +651,7 @@ function App(){
   function go(name,s='all',p=null){tab(name);filter(s);search('');limit(p);open(null);if(s!=='all')requestAnimationFrame(()=>document.getElementById('results')?.scrollIntoView({block:'start'}))}
   useEffect(()=>{const key=e=>{if(e.key==='Escape')open(null)};window.addEventListener('keydown',key);return()=>window.removeEventListener('keydown',key)},[])
   useEffect(()=>{const timer=setTimeout(()=>say(''),3500);return()=>clearTimeout(timer)},[notice])
-  const [data,set]=useState(),[page,tab]=useState('Incidents'),[query,search]=useState(''),[status,filter]=useState('all'),[id,open]=useState(),[error,warn]=useState(''),[busy,wait]=useState(false)
+  const [data,set]=useState(),[page,tab]=useState('Incidents'),[query,search]=useState(''),[status,filter]=useState('all'),[evCategory,setEvCategory]=useState('all'),[id,open]=useState(),[error,warn]=useState(''),[busy,wait]=useState(false)
   const retryDelay=React.useRef(2500)
   const pollAttempt=React.useRef(0)
   async function refresh(){
@@ -689,7 +709,7 @@ function App(){
     {admin&&page==='Models'&&<button onClick={()=>run('train')}>Train candidate</button>}</div>
     <WindowsBridge role={role} data={data} visible={page==='Monitoring'}/>
     <StoragePanel visible={page==='Storage'&&admin}/>
-    {page==='Storage'?null:page==='Monitoring'?<Monitoring data={data}/>:page==='Sessions'?<Sessions data={data}/>:page==='Events'?<section><div className="line"><h2>Recent events</h2><input placeholder="Filter events" value={query} onChange={e=>search(e.target.value)}/></div>{period&&<button onClick={()=>limit(null)}>{time(period[0])} – {time(period[1])} <X/></button>}<p>Showing matches from the latest 100 events</p>{data.stream.filter(e=>(!period||e.ts>=period[0]&&e.ts<=period[1])&&Object.values(e).join(' ').toLowerCase().includes(query.toLowerCase())).map(e=><article key={e.id}><div className="line"><b>{e.actor} · {e.kind.replaceAll('_',' ')}</b><small>{time(e.ts)}</small></div>{e.source} · {e.context?.layer} · {e.ip} · {e.target} · Risk {e.score??'pending'}</article>)}</section>:page==='Audit'?<section><History list={data.audit}/></section>:page==='Models'?<>
+    {page==='Storage'?null:page==='Monitoring'?<Monitoring data={data}/>:page==='Sessions'?<Sessions data={data}/>:page==='Events'?<section><div className="line"><h2>Recent events</h2><div className="line" style={{gap:8,flexWrap:'wrap'}}><select aria-label="Event category" value={evCategory} onChange={e=>setEvCategory(e.target.value)}>{['all','authentication','privilege','account','audit','defender','process','system','application','network','host'].map(c=><option key={c} value={c}>{c==='all'?'All categories':c}</option>)}</select><input placeholder="Filter events" value={query} onChange={e=>search(e.target.value)}/></div></div>{period&&<button onClick={()=>limit(null)}>{time(period[0])} – {time(period[1])} <X/></button>}<p>Showing matches from the latest 100 events</p>{data.stream.filter(e=>(!period||e.ts>=period[0]&&e.ts<=period[1])&&(evCategory==='all'||e.context?.event_category===evCategory||e.context?.layer===evCategory)&&Object.values(e).join(' ').toLowerCase().includes(query.toLowerCase())).map(e=><article key={e.id}><div className="line"><b>{e.actor} · {e.kind.replaceAll('_',' ')} {e.context?.synthetic&&<span className="flagged">Synthetic</span>}</b><small>{time(e.ts)}</small></div>{e.source} · {e.context?.event_category||e.context?.layer}{e.context?.event_id>0?' · ID '+e.context.event_id:''} · {e.ip} · {e.target} · Risk {e.score??'pending'}</article>)}</section>:page==='Audit'?<section><History list={data.audit}/></section>:page==='Models'?<>
       <Benchmark/><p>{data.labels} confirmed labels · The newest 25% are held out for anomaly evaluation. Review false positives and misses before approval.</p>
       {models.map(m=><section key={m.id}><div className="line"><h2>{m.id.slice(0,8)} · {m.state}</h2>{admin&&m.state!=='active'&&<button onClick={()=>run('models/'+m.id+'/'+(m.state==='candidate'?'approve':'rollback'))}>{m.state==='candidate'?'Approve & activate':'Roll back'}</button>}</div>
       <small>{time(m.ts)}</small><p>{Object.entries(m.metrics).map(([k,v])=>k.replaceAll('_',' ')+': '+v).join(' · ')}</p></section>)}</>:<>
@@ -697,7 +717,7 @@ function App(){
       <section className="list" id="results"><div className="line"><h2>{page==='Incidents'?'Incidents':'Flagged incidents'}</h2><label className="search"><Search/><input type="search" placeholder="Search actor, signal or ID" value={query} onChange={e=>search(e.target.value)}/></label>
       {page==='Incidents'&&<select aria-label="Status" value={status} onChange={e=>filter(e.target.value)}>{['all','High','Elevated','Moderate','open','flagged','malicious','benign','inconclusive'].map(s=><option key={s} value={s}>{s==='all'?'All incidents':s}</option>)}</select>}</div>
       <div className="scroll"><table><thead><tr>{['Risk','Detection','Actor','Status','Event time',''].map(k=><th key={k}>{k==='Risk'?<button className="quiet" onClick={()=>order(!sort)}>Risk {sort?'↓':'↕'}</button>:k}</th>)}</tr></thead><tbody>
-      {visible.map(i=><tr key={i.id} onClick={()=>open(i.id)}><td><b className={i.score>=90?'risk hot':i.score>=75?'risk':'risk mild'}>{i.score}</b></td><td><button className="quiet">{i.title}</button><small>{i.source} / {i.id.slice(0,8)}</small></td><td>{i.actor}</td><td><span className={i.status}>{i.status}</span></td><td>{time(i.ts)}</td><td><ChevronRight/></td></tr>)}</tbody></table></div>
+      {visible.map(i=><tr key={i.id} onClick={()=>open(i.id)}><td><b className={i.score>=90?'risk hot':i.score>=75?'risk':'risk mild'}>{i.score}</b></td><td><button className="quiet">{i.title} {i.evidence?.synthetic&&<span className="flagged">Synthetic</span>}</button><small>{i.source} / {i.id.slice(0,8)}</small></td><td>{i.actor}</td><td><span className={i.status}>{i.status}</span></td><td>{time(i.ts)}</td><td><ChevronRight/></td></tr>)}</tbody></table></div>
       <p>{visible.length?visible.length+' results from the latest 500 incidents':'No matching incidents'}</p></section></>}
     </main>{row&&<Drawer row={row} close={()=>open(null)} role={role} run={run}/>}</>
 }

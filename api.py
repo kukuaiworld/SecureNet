@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi import Request
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-from pydantic import BaseModel, AwareDatetime, Field, IPvAnyAddress, ConfigDict, TypeAdapter, ValidationError
+from pydantic import BaseModel, AwareDatetime, Field, IPvAnyAddress, ConfigDict, TypeAdapter, ValidationError, field_validator
 from pwdlib import PasswordHash
 from sqlalchemy import select, func, update, delete, inspect, text, case
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -862,7 +862,50 @@ class Context(BaseModel):
     received: int = Field(default=0,ge=0,le=10**15)
     security_log: bool = False
     defender_log: bool = False
+    channel: str = Field(default="", max_length=24)
+    event_id: int = Field(default=0, ge=0, le=65535)
+    event_category: str = Field(default="", max_length=32)
+    synthetic: bool = False
+    channel_status: dict[str, str] = Field(default_factory=dict, max_length=8)
+    last_collection_ts: float = Field(default=0, ge=0)
+    collected_events: int = Field(default=0, ge=0, le=10**9)
     flow_features: dict[str,float] = Field(default_factory=dict,max_length=15)
+
+    @field_validator("channel_status")
+    @classmethod
+    def _validate_channel_status(cls, value):
+        import windows_diagnostics
+        allowed_keys = set(windows_diagnostics.DEFAULT_CHANNELS.keys())
+        cleaned = {}
+        for k, v in (value or {}).items():
+            key = str(k).strip().lower()
+            val = str(v).strip().upper()
+            if key not in allowed_keys or val not in windows_diagnostics.ALL_STATUSES:
+                raise ValueError("Invalid channel_status entry")
+            cleaned[key] = val
+        return cleaned
+
+    @field_validator("channel")
+    @classmethod
+    def _validate_channel(cls, value):
+        if not value:
+            return ""
+        import windows_diagnostics
+        key = value.strip().lower()
+        if key not in windows_diagnostics.DEFAULT_CHANNELS:
+            raise ValueError("Invalid channel")
+        return key
+
+    @field_validator("event_category")
+    @classmethod
+    def _validate_event_category(cls, value):
+        if not value:
+            return ""
+        import windows_events
+        cat = value.strip().lower()
+        if cat not in windows_events.VALID_CATEGORIES:
+            raise ValueError("Invalid event_category")
+        return cat
 
 class Event(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
@@ -942,6 +985,101 @@ class DeviceTelemetry(BaseModel):
     queue_capacity: int = Field(default=0, ge=0, le=1000000)
     security_log: bool = False
     defender_log: bool = False
+    channel_status: dict[str, str] = Field(default_factory=dict, max_length=8)
+    in_event_log_readers: bool | None = None
+    last_collection_ts: float | None = Field(default=None, ge=0)
+    collected_events: int | None = Field(default=None, ge=0, le=10**9)
+
+    @field_validator("channel_status")
+    @classmethod
+    def _validate_status_channels(cls, value):
+        import windows_diagnostics
+        allowed_keys = set(windows_diagnostics.DEFAULT_CHANNELS.keys())
+        cleaned = {}
+        for k, v in (value or {}).items():
+            key = str(k).strip().lower()
+            val = str(v).strip().upper()
+            if key not in allowed_keys or val not in windows_diagnostics.ALL_STATUSES:
+                raise ValueError("Invalid channel_status entry")
+            cleaned[key] = val
+        return cleaned
+
+_device_telemetry_cache = {}
+_device_telemetry_lock = threading.Lock()
+
+def _merge_device_telemetry(device_id, st: DeviceTelemetry):
+    fields = st.model_fields_set
+    with _device_telemetry_lock:
+        cur = dict(_device_telemetry_cache.get(device_id) or {})
+        merged_ch = dict(cur.get("channel_status") or {})
+        if "channel_status" in fields and st.channel_status:
+            merged_ch.update(st.channel_status)
+        if merged_ch:
+            cur["channel_status"] = merged_ch
+        if "in_event_log_readers" in fields and st.in_event_log_readers is not None:
+            cur["in_event_log_readers"] = bool(st.in_event_log_readers)
+        if "last_collection_ts" in fields and st.last_collection_ts is not None:
+            cur["last_collection_ts"] = float(st.last_collection_ts)
+        if "collected_events" in fields and st.collected_events is not None:
+            cur["collected_events"] = int(st.collected_events)
+        if "security_log" in fields:
+            cur["security_log"] = bool(st.security_log)
+        elif "security" in merged_ch:
+            import windows_diagnostics
+            cur["security_log"] = merged_ch["security"] in windows_diagnostics.HEALTHY_STATUSES
+        if "defender_log" in fields:
+            cur["defender_log"] = bool(st.defender_log)
+        elif "defender" in merged_ch:
+            import windows_diagnostics
+            cur["defender_log"] = merged_ch["defender"] in windows_diagnostics.HEALTHY_STATUSES
+        _device_telemetry_cache[device_id] = cur
+        return dict(cur)
+
+def _load_device_telemetry_with_fallback(c, dev_row):
+    import windows_diagnostics
+    dev_id = dev_row["id"]
+    with _device_telemetry_lock:
+        cached = dict(_device_telemetry_cache.get(dev_id) or {})
+    ch_status = dict(cached.get("channel_status") or {})
+    last_coll = cached.get("last_collection_ts")
+    collected_cnt = cached.get("collected_events")
+    if not ch_status or last_coll is None or collected_cnt is None:
+        snap = c.execute(
+            select(events.c.context, events.c.ts)
+            .where(events.c.source == "windows", events.c.kind == "snapshot", events.c.actor == f"host.{dev_id}")
+            .order_by(events.c.ts.desc())
+            .limit(1)
+        ).first()
+        if snap and isinstance(snap.context, dict):
+            sctx = snap.context
+            if not ch_status and isinstance(sctx.get("channel_status"), dict):
+                ch_status = {
+                    str(k).lower(): str(v).upper()
+                    for k, v in sctx["channel_status"].items()
+                    if str(k).lower() in windows_diagnostics.DEFAULT_CHANNELS
+                    and str(v).upper() in windows_diagnostics.ALL_STATUSES
+                }
+            if last_coll is None and sctx.get("last_collection_ts"):
+                last_coll = float(sctx["last_collection_ts"])
+            elif last_coll is None and snap.ts:
+                last_coll = float(snap.ts)
+            if collected_cnt is None and sctx.get("collected_events") is not None:
+                collected_cnt = int(sctx["collected_events"])
+    sec_bool = cached.get("security_log", bool(dev_row["security_log"]))
+    dfd_bool = cached.get("defender_log", bool(dev_row["defender_log"]))
+    if "security" not in ch_status and sec_bool:
+        ch_status["security"] = windows_diagnostics.AVAILABLE
+    if "defender" not in ch_status and dfd_bool:
+        ch_status["defender"] = windows_diagnostics.AVAILABLE
+    return {
+        "channel_status": ch_status,
+        "in_event_log_readers": cached.get("in_event_log_readers"),
+        "last_collection_ts": last_coll,
+        "collected_events": int(collected_cnt or 0),
+        "security_log": sec_bool,
+        "defender_log": dfd_bool,
+        "monitoring_coverage": windows_diagnostics.compute_monitoring_coverage(ch_status),
+    }
 
 class WindowsEnvelope(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
@@ -1091,13 +1229,16 @@ def unpair_device(device_id: str, who=Depends(admin_csrf)):
 
 @app.get("/api/devices")
 def list_devices(request: Request, who=Depends(user)):
+    import windows_diagnostics
     ip = client_ip(request)
     consume_limit("devices", f"{who}:{ip}", RATE_DEVICES_LIMIT, 60, "/api/devices", f"{who}:{ip}")
     stamp = now()
     with engine.connect() as c:
         items = []
+        guidance_out = []
         for r in c.execute(select(devices).order_by(devices.c.paired_ts.desc()).limit(50)).mappings():
             session_active = bool(r["token_hash"] and r["session_expires_ts"] and r["session_expires_ts"] > stamp)
+            tel = _load_device_telemetry_with_fallback(c, r)
             entry = {
                 "id": r["id"],
                 "label": r["label"],
@@ -1105,12 +1246,16 @@ def list_devices(request: Request, who=Depends(user)):
                 "session_active": session_active,
                 "last_seen_ts": r["last_seen_ts"],
                 "last_sync_ts": r["last_sync_ts"],
+                "last_collection_ts": tel["last_collection_ts"],
+                "collected_events": tel["collected_events"],
                 "pending_count": r["pending_count"],
                 "retry_count": r["retry_count"],
                 "failed_count": r["failed_count"],
                 "queue_capacity": r["queue_capacity"],
-                "security_log": bool(r["security_log"]),
-                "defender_log": bool(r["defender_log"]),
+                "security_log": tel["security_log"],
+                "defender_log": tel["defender_log"],
+                "channel_status": tel["channel_status"],
+                "monitoring_coverage": tel["monitoring_coverage"],
                 "paired_ts": r["paired_ts"],
             }
             if who != "viewer":
@@ -1118,14 +1263,23 @@ def list_devices(request: Request, who=Depends(user)):
                 entry["paired_by"] = r["paired_by"]
                 entry["paired_origin"] = r["paired_origin"]
                 entry["session_expires_at"] = r["session_expires_ts"]
+            if who == "admin":
+                entry["in_event_log_readers"] = tel["in_event_log_readers"]
+                if not guidance_out:
+                    guidance_out = windows_diagnostics.build_permission_guidance(
+                        tel["channel_status"], tel["in_event_log_readers"]
+                    )
             items.append(entry)
         history = rows(c, select(delivery_receipts).order_by(delivery_receipts.c.ts.desc()).limit(50)) if who != "viewer" else []
-    return {
+    payload = {
         "bridge_port": BRIDGE_PORT,
         "receipt_key_fingerprint": RECEIPT_KEY_FINGERPRINT if who != "viewer" else None,
         "devices": items,
         "delivery_history": history,
     }
+    if who == "admin":
+        payload["permission_guidance"] = guidance_out
+    return payload
 
 @app.post("/api/events", status_code=202)
 async def ingest(request: Request, x_source_key: str = Header(""), _=Depends(source_auth)):
@@ -1153,7 +1307,7 @@ async def windows(request: Request, who=Depends(admin_csrf)):
     consume_limit("windows", key, RATE_WINDOWS_LIMIT, RATE_WINDOWS_WINDOW, "/api/windows", key)
     payload = await read_json_limited(request, MAX_BODY_BYTES_WINDOWS, "/api/windows", key)
     layers = {"snapshot":"host","flow":"network","login_failed":"host",
-              "privilege_change":"host","defender_alert":"host"}
+              "login_success":"host","access":"host","privilege_change":"host","defender_alert":"host"}
     if isinstance(payload, dict):
         try:
             env = WindowsEnvelope.model_validate(payload)
@@ -1195,15 +1349,16 @@ async def windows(request: Request, who=Depends(admin_csrf)):
                     if res.get("duplicate"):
                         duplicate_ids.append(item.external)
                 st = env.status
-                updates = dict(
-                    last_seen_ts=stamp,
-                    pending_count=st.pending_count,
-                    retry_count=st.retry_count,
-                    failed_count=st.failed_count,
-                    queue_capacity=st.queue_capacity,
-                    security_log=int(st.security_log),
-                    defender_log=int(st.defender_log),
-                )
+                merged = _merge_device_telemetry(env.device_id, st)
+                st_fields = st.model_fields_set
+                updates = dict(last_seen_ts=stamp)
+                for col in ("pending_count", "retry_count", "failed_count", "queue_capacity"):
+                    if col in st_fields:
+                        updates[col] = getattr(st, col)
+                if "security_log" in merged:
+                    updates["security_log"] = int(merged["security_log"])
+                if "defender_log" in merged:
+                    updates["defender_log"] = int(merged["defender_log"])
                 if accepted_ids:
                     updates["last_sync_ts"] = stamp
                 c.execute(update(devices).where(devices.c.id == env.device_id).values(**updates))
@@ -1557,14 +1712,22 @@ async def review(key: str, request: Request, who=Depends(user_csrf)):
             cases.c.id == key, cases.c.status == case.status).values(status=data.action)).rowcount
         if not updated:
             raise HTTPException(409, "Already reviewed")
+        is_synthetic = bool((case.evidence or {}).get("synthetic"))
+        label_excluded = False
         if data.action in ("malicious", "benign"):
-            try:
-                with c.begin_nested():
-                    c.execute(labels.insert().values(incident=key, verdict=data.action, features=case.features))
-            except IntegrityError:
-                raise HTTPException(409, "Already reviewed")
-        log(c, who, data.action, key, (data.opinion+" • " if data.action=="flagged" else "")+data.note.strip())
-    return {"ok": True}
+            if is_synthetic:
+                label_excluded = True
+            else:
+                try:
+                    with c.begin_nested():
+                        c.execute(labels.insert().values(incident=key, verdict=data.action, features=case.features))
+                except IntegrityError:
+                    raise HTTPException(409, "Already reviewed")
+        note_text = (data.opinion+" • " if data.action=="flagged" else "")+data.note.strip()
+        if label_excluded:
+            note_text += " [synthetic; excluded from training]"
+        log(c, who, data.action, key, note_text)
+    return {"ok": True, "label_excluded": label_excluded}
 
 @app.post("/api/train")
 def candidate(who=Depends(admin_csrf)):

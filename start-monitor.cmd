@@ -2,6 +2,10 @@
 cd /d "%~dp0"
 docker compose up -d --wait
 if errorlevel 1 goto failed
+if exist ".venv-agent\Scripts\python.exe" (
+  ".venv-agent\Scripts\python.exe" agent.py
+  goto end
+)
 if exist ".venv\Scripts\python.exe" (
   ".venv\Scripts\python.exe" agent.py
   goto end

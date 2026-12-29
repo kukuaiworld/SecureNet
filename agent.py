@@ -551,47 +551,13 @@ def emit(queue: EventQueue, device_id: str, kind, layer, title, external=None, s
 
 
 def logs(queue: EventQueue, device_id: str, channel, codes):
-    last = queue.get_checkpoint(channel)
-    script = """
-    $ErrorActionPreference='Stop'
-    $channel='CHANNEL'
-    $end=(Get-WinEvent -LogName $channel -MaxEvents 1).RecordId
-    $start=STARTID
-    if ($start -gt $end) { $start=0 }
-    $query='*[System[(CODES) and EventRecordID > '+$start+' and EventRecordID <= '+$end+']]'
-    $items=@()
-    try {
-      $items=@(Get-WinEvent -LogName $channel -FilterXPath $query -Oldest -MaxEvents 100 |
-        ForEach-Object { @{id=$_.Id; record=$_.RecordId; stamp=([DateTimeOffset]$_.TimeCreated).ToUnixTimeMilliseconds()} })
-    } catch { if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw } }
-    if ($items.Count -eq 100) { $end=$items[-1].record }
-    @{items=$items; high=$end} | ConvertTo-Json -Compress -Depth 4
-    """.replace("CHANNEL", channel).replace("STARTID", str(last) if last is not None else "$end").replace(
-        "CODES", " or ".join("EventID=" + str(n) for n in codes)
-    )
-    try:
-        result = json.loads(
-            subprocess.check_output(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-            )
-        )
-    except (subprocess.SubprocessError, ValueError, OSError):
-        return False
-    for row in result["items"]:
-        emit(
-            queue,
-            device_id,
-            codes[row["id"]],
-            "host",
-            "Windows event " + str(row["id"]),
-            f'{device_id}-{row["id"]}-{row["record"]}-{row["stamp"]}',
-            row["stamp"] / 1000,
-        )
-    queue.set_checkpoint(channel, result["high"])
-    return True
+    """Compatibility wrapper forwarding to windows_events.collect_channel when supported."""
+    import windows_events
+    ck = windows_events.SHORT_CHANNELS.get(str(channel).lower())
+    if ck:
+        res = windows_events.collect_channel(queue, device_id, ck)
+        return res["status"] in ("AVAILABLE", "NO_MATCHING_EVENTS")
+    return False
 
 
 def _retry_delay(retry_after_header, step: int, rng=None) -> float:
@@ -659,6 +625,10 @@ class BridgeState:
         self.backoff_step = 0
         self.security_log = False
         self.defender_log = False
+        self.channel_status = {k: "UNKNOWN_ERROR" for k in ("security", "defender", "system", "application")}
+        self.in_event_log_readers = None
+        self.last_collection_ts = None
+        self.collected_events = 0
         self.last_heartbeat_ts = None
         self._approval_hash = ""
         self._approval_expires_ts = 0.0
@@ -722,6 +692,10 @@ class BridgeState:
             sess_exp = self._session_expires_ts if session_active else None
             sec = self.security_log
             dfd = self.defender_log
+            ch_st = dict(self.channel_status)
+            in_elr = self.in_event_log_readers
+            coll_ts = self.last_collection_ts
+            coll_cnt = self.collected_events
             hb = self.last_heartbeat_ts
         stats = self.queue.stats()
         fp = public_key_fingerprint(creds["receipt_public_key"]) if creds else None
@@ -736,6 +710,10 @@ class BridgeState:
             "session_expires_at": sess_exp,
             "security_log": sec,
             "defender_log": dfd,
+            "channel_status": ch_st,
+            "in_event_log_readers": in_elr,
+            "last_collection_ts": coll_ts,
+            "collected_events": coll_cnt,
             "last_heartbeat_ts": hb,
             **stats,
         }
@@ -1157,6 +1135,15 @@ def main():
 
     guard = open(ROOT / ("agent-bridge.lock" if bridge_mode else "agent.lock"), "a+b")
     msvcrt.locking(guard.fileno(), msvcrt.LK_NBLCK, 1)
+    import windows_diagnostics
+    import windows_events
+    coll_cfg = windows_events.load_collector_settings()
+    membership = windows_diagnostics.check_event_log_readers(timeout=coll_cfg["query_timeout"])
+    in_elr = membership.get("in_event_log_readers")
+    if state is not None:
+        with state._lock:
+            state.in_event_log_readers = in_elr
+    total_collected = 0
     old = set(psutil.pids())
     net = psutil.net_io_counters()
     previous = time.monotonic()
@@ -1166,8 +1153,20 @@ def main():
             try:
                 if state is not None:
                     state.ensure_fresh_approval_if_needed()
-                security = logs(queue, dev_id, "Security", {4625: "login_failed", 4728: "privilege_change", 4732: "privilege_change"})
-                defender = logs(queue, dev_id, "Microsoft-Windows-Windows Defender/Operational", {1116: "defender_alert"})
+                ch_results = {}
+                cycle_collected = 0
+                for ck in ("security", "defender", "system", "application"):
+                    res = windows_events.collect_channel(
+                        queue, dev_id, ck,
+                        batch_size=coll_cfg["batch_size"],
+                        timeout_seconds=coll_cfg["query_timeout"],
+                    )
+                    ch_results[ck] = res["status"]
+                    cycle_collected += int(res.get("collected", 0))
+                total_collected += cycle_collected
+                cycle_ts = time.time()
+                security = ch_results["security"] in windows_diagnostics.HEALTHY_STATUSES
+                defender = ch_results["defender"] in windows_diagnostics.HEALTHY_STATUSES
                 pids = set(psutil.pids())
                 current = psutil.net_io_counters()
                 live = [c for c in psutil.net_connections("tcp") if c.raddr and c.status == "ESTABLISHED"]
@@ -1187,7 +1186,10 @@ def main():
                 sockets = current_sockets
                 ok1 = emit(queue, dev_id, "snapshot", "host", "Windows processes",
                            processes=len(pids), started=len(pids - old),
-                           security_log=security, defender_log=defender)
+                           security_log=security, defender_log=defender,
+                           channel_status=ch_results,
+                           last_collection_ts=cycle_ts,
+                           collected_events=total_collected)
                 ok2 = emit(queue, dev_id, "flow", "network", "Established TCP connections",
                            protocol="TCP", duration=round(tick - previous, 2),
                            new_connections=born, short_lived=brief, owners=len(owners), top_processes=top,
@@ -1198,20 +1200,24 @@ def main():
                     with state._lock:
                         state.security_log = security
                         state.defender_log = defender
-                        state.last_heartbeat_ts = time.time()
+                        state.channel_status = dict(ch_results)
+                        state.last_collection_ts = cycle_ts
+                        state.collected_events = total_collected
+                        state.last_heartbeat_ts = cycle_ts
                 if not (ok1 and ok2):
                     print("Queue capacity reached; overflow count:", queue.stats()["overflow_count"], flush=True)
+                cov = windows_diagnostics.compute_monitoring_coverage(ch_results)
                 if bridge_mode:
-                    print("Sample queued", len(peers), "TCP connections", security, defender, flush=True)
+                    print(f"Sample queued {len(peers)} TCP | coverage {cov['available']}/{cov['total']} | events +{cycle_collected}", flush=True)
                 else:
                     retry_wait = flush_direct(client, queue)
                     if retry_wait:
-                        time.sleep(max(0.0, retry_wait - 15.0))
+                        time.sleep(max(0.0, retry_wait - coll_cfg["poll_interval"]))
                     else:
-                        print("Sample delivered", len(peers), "TCP connections", security, defender, flush=True)
+                        print(f"Sample delivered {len(peers)} TCP | coverage {cov['available']}/{cov['total']} | events +{cycle_collected}", flush=True)
             except (OSError, httpx.HTTPError, sqlite3.Error) as exc:
                 print(type(exc).__name__, flush=True)
-            time.sleep(15)
+            time.sleep(coll_cfg["poll_interval"])
     finally:
         if server is not None:
             server.shutdown()

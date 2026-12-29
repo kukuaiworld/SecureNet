@@ -61,6 +61,8 @@ def process(c, event_id):
         signals = evidence["signals"]
         evidence["event_ids"] = [e.id for e in (related if "Gradual object enumeration" in signals else window)]
         evidence["link_basis"]=identity(row).partition(":")[0] or "actor and time"
+        if any((e.context or {}).get("synthetic") for e in related if e.id in evidence["event_ids"]):
+            evidence["synthetic"]=True
         values.update(actor=row.actor, source=row.source, evidence=evidence, ts=row.ts,
                       title=max(signals, key=signals.get) if signals else "Unusual session behavior")
         case = c.execute(select(cases).where(cases.c.session == session).with_for_update()).first()

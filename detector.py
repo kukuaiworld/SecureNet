@@ -151,9 +151,33 @@ def detect(history, model, related=None):
         if novel[0]>iso_cut:
             signals["Unusual flow profile"]=76
     if last.kind=="defender_alert":
-        signals["Windows Defender detection"]=98
+        win_eid=int(ctx.get("event_id") or 0) if last.source=="windows" else 0
+        if win_eid==5001:
+            signals["Windows Defender protection disabled"]=94
+        elif win_eid==1117:
+            signals["Windows Defender threat remediation"]=85
+        elif win_eid==5007:
+            signals["Windows Defender configuration changed"]=70
+        else:
+            signals["Windows Defender detection"]=98
     if last.kind=="privilege_change" and last.source=="windows":
-        signals["Windows group membership changed"]=80
+        win_eid=int(ctx.get("event_id") or 0)
+        if win_eid==1102:
+            signals["Windows security audit log cleared"]=96
+        elif win_eid==4720:
+            signals["Windows local account created"]=75
+        elif win_eid==4726:
+            signals["Windows local account deleted"]=78
+        elif win_eid==7045:
+            signals["Windows service installed"]=72
+        elif win_eid==4672:
+            priv_recent=sum(1 for e in recent if e.source=="windows" and (e.context or {}).get("event_id")==4672)
+            if priv_recent>=5:
+                signals["Repeated Windows privilege assignments"]=76
+        else:
+            signals["Windows group membership changed"]=80
+    if last.kind=="login_failed" and last.source=="windows" and int(ctx.get("event_id") or 0)==4740:
+        signals["Windows account lockout detected"]=78
     if last.kind in ("snapshot","flow") and not ctx.get("flow_features"):
         past=[e.context for e in related[:-1] if e.kind==last.kind and e.context]
         features["baseline_samples"]=len(past)

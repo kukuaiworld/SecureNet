@@ -8,6 +8,8 @@
 !migrate.py
 !backup_common.py
 !retention.py
+!windows_events.py
+!windows_diagnostics.py
 !alembic.ini
 !migrations/
 !migrations/**
