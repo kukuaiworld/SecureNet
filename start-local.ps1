@@ -29,7 +29,7 @@ if (-not (Test-Path $Python)) {
     throw "Virtual environment missing at $Python. Create .venv and install requirements.txt and requirements-agent.txt first."
 }
 
-& $Python -c "import fastapi, uvicorn, sqlalchemy, sklearn, httpx, psutil, pwdlib" | Out-Null
+& $Python -c "import fastapi, uvicorn, sqlalchemy, sklearn, httpx, psutil, pwdlib, cryptography" | Out-Null
 
 function Get-SentinelProcesses {
     $rootPattern = [regex]::Escape($Root)

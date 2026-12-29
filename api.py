@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, Depends, HTTPException, Header, Response, Cookie
 from fastapi.staticfiles import StaticFiles
 from fastapi import Request
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from pydantic import BaseModel, AwareDatetime, Field, IPvAnyAddress, ConfigDict, TypeAdapter, ValidationError
 from pwdlib import PasswordHash
 from sqlalchemy import select, func, update, delete, inspect, text, case
@@ -59,7 +61,8 @@ def _parse_trusted_origins():
                     items.append(origin)
         return frozenset(items)
     api_port = os.getenv("API_PORT", "8000").strip() or "8000"
-    for port in {"8000", "8080", api_port}:
+    frontend_port = os.getenv("FRONTEND_PORT", "8080").strip() or "8080"
+    for port in {"8000", frontend_port, api_port}:
         if port.isdigit() and 1 <= int(port) <= 65535:
             items.append(f"http://127.0.0.1:{port}")
             items.append(f"http://localhost:{port}")
@@ -268,11 +271,15 @@ BRIDGE_PAIRING_TTL = _env_int("BRIDGE_PAIRING_TTL_SECONDS", 300, 60, 900)
 BRIDGE_SESSION_TTL = _env_int("BRIDGE_SESSION_TTL_SECONDS", 3600, 60, 86400)
 RATE_PAIRING_LIMIT = _env_int("RATE_PAIRING_LIMIT", 10, 1, 100)
 RATE_DEVICES_LIMIT = _env_int("RATE_DEVICES_LIMIT", 60, 1, 1000)
-DEVICE_RECEIPT_MASTER_KEY = hmac.new(
-    (os.getenv("DEVICE_RECEIPT_KEY") or source_key).encode(),
-    b"sentinel-device-receipt-v1",
+_RECEIPT_SEED = hmac.new(
+    (os.getenv("DEVICE_RECEIPT_KEY") or source_key).encode("utf-8"),
+    b"sentinel-ed25519-receipt-v2",
     hashlib.sha256,
 ).digest()
+_RECEIPT_PRIVATE_KEY = Ed25519PrivateKey.from_private_bytes(_RECEIPT_SEED)
+_RECEIPT_PUBLIC_KEY_BYTES = _RECEIPT_PRIVATE_KEY.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+RECEIPT_PUBLIC_KEY_HEX = _RECEIPT_PUBLIC_KEY_BYTES.hex()
+RECEIPT_KEY_FINGERPRINT = hashlib.sha256(_RECEIPT_PUBLIC_KEY_BYTES).hexdigest()[:16]
 CSP_POLICY = (
     "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
     f"connect-src 'self' http://127.0.0.1:{BRIDGE_PORT}; "
@@ -280,26 +287,27 @@ CSP_POLICY = (
     "object-src 'none'; base-uri 'none'; form-action 'self'"
 )
 
-def _device_receipt_key(device_id, key_version):
-    return hmac.new(
-        DEVICE_RECEIPT_MASTER_KEY,
-        f"receipt:{device_id}:{key_version}".encode(),
-        hashlib.sha256,
-    ).hexdigest()
-
-def _sign_receipt(device_id, origin, external_ids, ts, key_version):
-    ids = sorted(set(external_ids))
-    canonical = f"{device_id}|{origin}|{','.join(ids)}|{ts}|{key_version}"
-    key = _device_receipt_key(device_id, key_version)
-    sig = hmac.new(key.encode(), canonical.encode(), hashlib.sha256).hexdigest()
-    return {
+def _sign_receipt(device_id, origin, accepted_ids, rejected_items, ts, key_version):
+    clean_accepted = sorted(set(accepted_ids))
+    clean_rejected = sorted(
+        [
+            {"external": str(r["external"]), "status": int(r["status"])}
+            for r in (rejected_items or [])
+        ],
+        key=lambda x: (x["external"], x["status"]),
+    )
+    payload = {
+        "v": 2,
         "device_id": device_id,
         "origin": origin,
-        "external_ids": ids,
-        "ts": ts,
-        "key_version": key_version,
-        "sig": sig,
+        "key_version": int(key_version),
+        "ts": int(ts),
+        "accepted_ids": clean_accepted,
+        "rejected": clean_rejected,
     }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    sig = _RECEIPT_PRIVATE_KEY.sign(canonical).hex()
+    return {"payload": payload, "sig": sig}
 
 _rl_sqlite_lock = threading.RLock()
 _rl_cleanup_lock = threading.Lock()
@@ -951,7 +959,8 @@ async def confirm_pairing(request: Request, who=Depends(admin_csrf)):
     return {
         "device_id": data.device_id,
         "key_version": kv,
-        "receipt_key": _device_receipt_key(data.device_id, kv),
+        "receipt_public_key": RECEIPT_PUBLIC_KEY_HEX,
+        "receipt_key_fingerprint": RECEIPT_KEY_FINGERPRINT,
         "paired_origin": origin,
         "session_expires_at": sess_exp,
     }
@@ -981,7 +990,8 @@ async def rotate_device(device_id: str, request: Request, who=Depends(admin_csrf
     return {
         "device_id": device_id,
         "key_version": kv,
-        "receipt_key": _device_receipt_key(device_id, kv),
+        "receipt_public_key": RECEIPT_PUBLIC_KEY_HEX,
+        "receipt_key_fingerprint": RECEIPT_KEY_FINGERPRINT,
         "paired_origin": row.paired_origin,
         "session_expires_at": sess_exp,
     }
@@ -1044,7 +1054,12 @@ def list_devices(request: Request, who=Depends(user)):
                 entry["session_expires_at"] = r["session_expires_ts"]
             items.append(entry)
         history = rows(c, select(delivery_receipts).order_by(delivery_receipts.c.ts.desc()).limit(50)) if who != "viewer" else []
-    return {"bridge_port": BRIDGE_PORT, "devices": items, "delivery_history": history}
+    return {
+        "bridge_port": BRIDGE_PORT,
+        "receipt_key_fingerprint": RECEIPT_KEY_FINGERPRINT if who != "viewer" else None,
+        "devices": items,
+        "delivery_history": history,
+    }
 
 @app.post("/api/events", status_code=202)
 async def ingest(request: Request, x_source_key: str = Header(""), _=Depends(source_auth)):
@@ -1133,7 +1148,14 @@ async def windows(request: Request, who=Depends(admin_csrf)):
                         accepted_count=len(accepted_ids), duplicate_count=len(duplicate_ids),
                         failed_count=len(rejected), status=batch_status,
                     ))
-                receipt = _sign_receipt(env.device_id, dev.paired_origin, accepted_ids, receipt_ts, int(dev.key_version)) if accepted_ids else None
+                receipt = _sign_receipt(
+                    env.device_id,
+                    dev.paired_origin,
+                    accepted_ids,
+                    rejected,
+                    receipt_ts,
+                    int(dev.key_version),
+                ) if (accepted_ids or rejected) else None
         except HTTPException:
             raise
         return {

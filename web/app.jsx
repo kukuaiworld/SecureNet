@@ -124,7 +124,7 @@ function Pulse({data,hours,range,go}){
 }
 function WindowsBridge({role,data,visible}){
   const admin=role==='admin'
-  const [info,setInfo]=useState({bridge_port:18761,devices:[],delivery_history:[]})
+  const [info,setInfo]=useState({bridge_port:null,receipt_key_fingerprint:null,devices:[],delivery_history:[]})
   const [bridgeStatus,setBridgeStatus]=useState(null)
   const [bridgeToken,setBridgeToken]=useState('')
   const [connectedId,setConnectedId]=useState('')
@@ -135,8 +135,8 @@ function WindowsBridge({role,data,visible}){
   const [message,setMessage]=useState('')
   const [permStatus,setPermStatus]=useState('unknown')
   const [working,setWorking]=useState(false)
-  const port=info.bridge_port||18761
-  const bridgeUrl='http://127.0.0.1:'+port
+  const port=info.bridge_port
+  const bridgeUrl=port?'http://127.0.0.1:'+port:''
 
   async function refreshDevices(){
     try{
@@ -163,6 +163,7 @@ function WindowsBridge({role,data,visible}){
   },[])
 
   async function bridgeFetch(path,options={}){
+    if(!bridgeUrl)throw Error('Bridge port configuration unavailable. Refresh status.')
     const headers={...(options.headers||{})}
     if(bridgeToken&&!options.skipAuth)headers['X-Bridge-Token']=bridgeToken
     try{
@@ -239,7 +240,7 @@ function WindowsBridge({role,data,visible}){
         body:JSON.stringify({
           device_id:confirmed.device_id,
           key_version:confirmed.key_version,
-          receipt_key:confirmed.receipt_key,
+          receipt_public_key:confirmed.receipt_public_key,
           paired_origin:confirmed.paired_origin,
           session_expires_at:confirmed.session_expires_at,
         }),
@@ -281,7 +282,7 @@ function WindowsBridge({role,data,visible}){
         body:JSON.stringify({
           device_id:rotated.device_id,
           key_version:rotated.key_version,
-          receipt_key:rotated.receipt_key,
+          receipt_public_key:rotated.receipt_public_key,
           paired_origin:rotated.paired_origin,
           session_expires_at:rotated.session_expires_at,
         }),
@@ -363,11 +364,11 @@ function WindowsBridge({role,data,visible}){
             },
             events:batch,
           })
-          if(uploaded&&(uploaded.receipt||uploaded.rejected?.length)){
+          if(uploaded&&uploaded.receipt){
             const ackRes=await fetch(bridgeUrl+'/ack',{
               method:'POST',signal:control.signal,credentials:'omit',redirect:'error',cache:'no-store',
               headers:{'Content-Type':'application/json','X-Bridge-Token':bridgeToken},
-              body:JSON.stringify({receipt:uploaded.receipt||null,rejected:uploaded.rejected||[]}),
+              body:JSON.stringify({receipt:uploaded.receipt}),
             })
             if(ackRes.ok){const ackJson=await ackRes.json();setBridgeStatus(prev=>({...prev,...ackJson}))}
           }
@@ -436,12 +437,14 @@ function WindowsBridge({role,data,visible}){
       <div><small>Security log</small><strong>{secLog?'Available':'Unavailable'}</strong></div>
       <div><small>Defender log</small><strong>{dfdLog?'Available':'Unavailable'}</strong></div>
       <div><small>Browser permission</small><strong>{permStatus}</strong></div>
+      {role!=='viewer'&&(bridgeStatus?.receipt_key_fingerprint||info.receipt_key_fingerprint)&&<div><small>Receipt key fingerprint</small><strong>{bridgeStatus?.receipt_key_fingerprint||info.receipt_key_fingerprint}</strong></div>}
     </div>
+    {!bridgeToken&&paired&&<p>Bridge session is inactive in this tab (refreshing or closing a tab clears the in-memory session token). Click Reconnect and enter a fresh single-use approval code from the agent console to resume live sync.</p>}
     {permStatus==='denied'&&<p className="down">Browser Local Network Access is denied. Open site settings in Chrome or Edge, allow Local Network Access for {location.origin}, and reload this page.</p>}
     {message&&<p>{message}</p>}
     {admin&&<div className="line" style={{flexWrap:'wrap',justifyContent:'flex-start',marginTop:12}}>
-      <button type="button" disabled={working} onClick={startPairing}>Pair Device</button>
-      <button type="button" disabled={working} onClick={()=>{setMode('reconnecting');setApprovalCode('');setPairingCode('');setMessage('Enter the local approval code shown in start-cloud-monitor.cmd to reconnect.')}}>Reconnect</button>
+      <button type="button" disabled={working||!port} onClick={startPairing}>Pair Device</button>
+      <button type="button" disabled={working||!port} onClick={()=>{setMode('reconnecting');setApprovalCode('');setPairingCode('');setMessage('Enter the fresh single-use approval code shown in start-cloud-monitor.cmd to reconnect.')}}>Reconnect</button>
       <button type="button" disabled={working||(!bridgeToken&&!primary?.session_active)} onClick={()=>disconnect(primary?.id)}>Disconnect Device</button>
       <button type="button" disabled={working||!primary||primary.status!=='paired'} onClick={()=>unpair(primary?.id)}>Unpair Device</button>
       <button type="button" className="quiet" disabled={working} onClick={refreshBridgeStatus}><RefreshCw/>Refresh Status</button>

@@ -5,7 +5,9 @@ RUN npm ci --omit=dev
 COPY web web
 RUN npm run build
 FROM nginx:alpine AS frontend
-COPY nginx.conf /etc/nginx/conf.d/default.conf
+ENV BRIDGE_PORT=18761
+ENV NGINX_ENVSUBST_FILTER=^BRIDGE_PORT$
+COPY nginx.conf /etc/nginx/templates/default.conf.template
 COPY --from=ui /ui/dist /usr/share/nginx/html
 FROM python:3.12-slim
 WORKDIR /app

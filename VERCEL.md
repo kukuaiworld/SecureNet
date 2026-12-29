@@ -59,8 +59,9 @@ leaves production domains open. Review exceptions, share links and automation
 bypasses. Test anonymous requests against production and generated URLs.
 The local agent targets localhost (or pairs with an authorized dashboard origin via
 the loopback bridge documented in `docs/WINDOWS_BRIDGE_SECURITY.md`, requiring
-explicit local approval, Chrome/Edge Local Network Access permission, and matching
-`BRIDGE_TRUSTED_ORIGINS` / `TRUSTED_ORIGINS`). Its source key alone cannot pass Vercel
+explicit single-use local approval, Chrome/Edge Local Network Access permission, and matching
+`BRIDGE_TRUSTED_ORIGINS` / `TRUSTED_ORIGINS`; optionally set `BRIDGE_RECEIPT_PUBLIC_KEY`
+on the agent to pin the backend Ed25519 receipt signing key). Its source key alone cannot pass Vercel
 Authentication. Arrange a trusted HTTPS ingestion gateway or approved sender
 integration that passes both controls. Never distribute a project-wide
 automation bypass to endpoints or put it in URLs or client code. Optionally set

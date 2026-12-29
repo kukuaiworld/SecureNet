@@ -20,20 +20,17 @@ import threading
 import time
 import uuid
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 import httpx
 import psutil
 
 ROOT = Path(__file__).resolve().parent
-DEFAULT_TRUSTED_ORIGINS = (
-    "http://127.0.0.1:8000",
-    "http://localhost:8000",
-    "http://127.0.0.1:8080",
-    "http://localhost:8080",
-    "https://secure-net-blond.vercel.app",
-)
+DEFAULT_LOCAL_PORTS = ("8000", "8080")
 _ORIGIN_RE = re.compile(r"^https?://[A-Za-z0-9.\-\[\]:]+$")
 _DEVICE_ID_RE = re.compile(r"^[a-f0-9]{12,64}$")
 _HEX64_RE = re.compile(r"^[a-f0-9]{64}$")
+_HEX128_RE = re.compile(r"^[a-f0-9]{128}$")
 _PERMANENT_STATUSES = frozenset({409, 413, 422})
 _RETRY_STATUSES = frozenset({429, 503})
 _ALLOWED_PATHS = {
@@ -86,10 +83,43 @@ def validate_loopback_host(host):
     return str(addr)
 
 
+def validate_receipt_public_key(raw):
+    value = (raw or "").strip().lower()
+    if not value:
+        return None
+    if not _HEX64_RE.fullmatch(value):
+        raise ValueError("BRIDGE_RECEIPT_PUBLIC_KEY must be a 64-character lowercase hex Ed25519 public key")
+    # Ensure bytes represent a valid Ed25519 public key.
+    Ed25519PublicKey.from_public_bytes(bytes.fromhex(value))
+    return value
+
+
+def _default_trusted_origins():
+    ports = set(DEFAULT_LOCAL_PORTS)
+    api_port = os.getenv("API_PORT", "").strip()
+    if api_port.isdigit() and 1 <= int(api_port) <= 65535:
+        ports.add(api_port)
+    frontend_port = os.getenv("FRONTEND_PORT", "").strip()
+    if frontend_port.isdigit() and 1 <= int(frontend_port) <= 65535:
+        ports.add(frontend_port)
+    origins = []
+    for port in sorted(ports):
+        origins.append(f"http://127.0.0.1:{port}")
+        origins.append(f"http://localhost:{port}")
+    sentinel_url = os.getenv("SENTINEL_URL", "").strip()
+    if sentinel_url:
+        parsed = urlparse(sentinel_url)
+        if parsed.scheme in ("http", "https") and parsed.netloc and not parsed.username and not parsed.password:
+            candidate = f"{parsed.scheme}://{parsed.netloc}"
+            if _ORIGIN_RE.fullmatch(candidate) and candidate not in origins:
+                origins.append(candidate)
+    return frozenset(origins)
+
+
 def parse_trusted_origins(raw=None):
     source = os.getenv("BRIDGE_TRUSTED_ORIGINS", "") if raw is None else raw
     if not source.strip():
-        return frozenset(DEFAULT_TRUSTED_ORIGINS)
+        return _default_trusted_origins()
     origins = []
     for entry in source.split(","):
         origin = entry.strip()
@@ -108,6 +138,8 @@ def load_bridge_config():
         "host": validate_loopback_host(os.getenv("BRIDGE_HOST", "127.0.0.1")),
         "port": _env_int("BRIDGE_PORT", 18761, 1024, 65535),
         "trusted_origins": parse_trusted_origins(),
+        "receipt_public_key": validate_receipt_public_key(os.getenv("BRIDGE_RECEIPT_PUBLIC_KEY", "")),
+        "approval_ttl": _env_int("BRIDGE_APPROVAL_TTL_SECONDS", 300, 30, 1800),
         "timeout_seconds": _env_float("BRIDGE_TIMEOUT_SECONDS", 5.0, 0.5, 30.0),
         "max_body_bytes": _env_int("BRIDGE_MAX_BODY_BYTES", 65536, 1024, 1048576),
         "rate_limit": _env_int("BRIDGE_RATE_LIMIT", 60, 1, 1000),
@@ -127,8 +159,12 @@ def _digest(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def public_key_fingerprint(hex_pubkey: str) -> str:
+    return hashlib.sha256(bytes.fromhex(hex_pubkey)).hexdigest()[:16]
+
+
 def _device_id():
-    name = os.environ.get("COMPUTERNAME") or os.uname().nodename if hasattr(os, "uname") else os.environ.get("COMPUTERNAME", "local")
+    name = os.environ.get("COMPUTERNAME") or (os.uname().nodename if hasattr(os, "uname") else "local")
     return hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
 
 
@@ -184,7 +220,7 @@ def _restrict_file_mode(path: Path):
 
 
 class CredentialStore:
-    """Stores persistent device pairing credentials using Windows DPAPI (0600 file on POSIX)."""
+    """Stores device pairing metadata and backend Ed25519 public key via Windows DPAPI (0600 on POSIX)."""
 
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -195,18 +231,19 @@ class CredentialStore:
             return self.path.is_file()
 
     def save(self, data: dict):
-        required = {"device_id", "key_version", "receipt_key", "paired_origin", "paired_ts"}
+        required = {"device_id", "key_version", "receipt_public_key", "paired_origin", "paired_ts"}
         if not required.issubset(data):
             raise ValueError("Missing credential fields")
         if not _DEVICE_ID_RE.fullmatch(str(data["device_id"])):
             raise ValueError("Invalid device_id")
-        if not _HEX64_RE.fullmatch(str(data["receipt_key"])):
-            raise ValueError("Invalid receipt_key")
-        # Never persist short-lived browser bridge tokens.
+        pubkey = validate_receipt_public_key(str(data["receipt_public_key"]))
+        if not pubkey:
+            raise ValueError("Invalid receipt_public_key")
+        # Never persist short-lived browser bridge tokens or any private signing secret.
         clean = {
             "device_id": str(data["device_id"]),
             "key_version": int(data["key_version"]),
-            "receipt_key": str(data["receipt_key"]),
+            "receipt_public_key": pubkey,
             "paired_origin": str(data["paired_origin"]),
             "paired_ts": float(data["paired_ts"]),
             "label": str(data.get("label", "Windows PC"))[:64],
@@ -236,7 +273,7 @@ class CredentialStore:
         data = json.loads(_dpapi_unprotect(raw).decode("utf-8"))
         if (not isinstance(data, dict)
                 or not _DEVICE_ID_RE.fullmatch(str(data.get("device_id", "")))
-                or not _HEX64_RE.fullmatch(str(data.get("receipt_key", "")))):
+                or not validate_receipt_public_key(str(data.get("receipt_public_key", "")))):
             raise ValueError("Corrupted credential store")
         return data
 
@@ -375,7 +412,7 @@ class EventQueue:
                 ext_id, code, detail = item
                 cur = self.conn.execute(
                     "UPDATE queue SET status='failed', last_attempt_ts=?, retry_count=retry_count+1, last_error=? "
-                    "WHERE id=? AND status != 'acked'",
+                    "WHERE id=? AND status='pending'",
                     (stamp, f"HTTP {int(code)}: {str(detail)[:120]}", str(ext_id)),
                 )
                 changed += cur.rowcount
@@ -384,7 +421,8 @@ class EventQueue:
 
     def schedule_retry(self, external_ids, wait_seconds: float, now_ts=None, error: str = "retry") -> int:
         stamp = float(time.time() if now_ts is None else now_ts)
-        nxt = stamp + max(0.0, min(300.0, float(wait_seconds)))
+        # Bound delay so retry scheduling cannot indefinitely suppress pending events.
+        nxt = stamp + max(0.0, min(60.0, float(wait_seconds)))
         ids = [str(x) for x in set(external_ids) if isinstance(x, str) and x]
         if not ids:
             return 0
@@ -434,44 +472,69 @@ class EventQueue:
         }
 
 
-def verify_receipt(receipt, creds, now_ts=None, max_age: int = 300):
+def verify_receipt(receipt, creds, pinned_pubkey=None, now_ts=None, max_age: int = 300):
+    """Verify an Ed25519 backend-signed delivery receipt covering both accepted and rejected events."""
     if not isinstance(receipt, dict):
-        return False, "Missing receipt", []
+        return False, "Missing receipt", [], []
     if not isinstance(creds, dict):
-        return False, "Device not paired", []
-    dev_id = receipt.get("device_id")
-    origin = receipt.get("origin")
-    ext_ids = receipt.get("external_ids")
-    ts = receipt.get("ts")
-    kv = receipt.get("key_version")
+        return False, "Device not paired", [], []
+    payload = receipt.get("payload")
     sig = receipt.get("sig")
+    if not isinstance(payload, dict) or not isinstance(sig, str) or not _HEX128_RE.fullmatch(sig):
+        return False, "Malformed receipt", [], []
+    if payload.get("v") != 2 or set(payload.keys()) != {
+        "v", "device_id", "origin", "key_version", "ts", "accepted_ids", "rejected"
+    }:
+        return False, "Unsupported receipt format", [], []
+    dev_id = payload.get("device_id")
+    origin = payload.get("origin")
+    accepted_ids = payload.get("accepted_ids")
+    rejected_items = payload.get("rejected")
+    ts = payload.get("ts")
+    kv = payload.get("key_version")
     if (not isinstance(dev_id, str) or not isinstance(origin, str)
-            or not isinstance(sig, str) or not _HEX64_RE.fullmatch(sig)
-            or not isinstance(ext_ids, list) or not (1 <= len(ext_ids) <= 50)
-            or not all(isinstance(x, str) and 1 <= len(x) <= 100 for x in ext_ids)):
-        return False, "Malformed receipt", []
+            or not isinstance(accepted_ids, list) or len(accepted_ids) > 50
+            or not all(isinstance(x, str) and 1 <= len(x) <= 100 for x in accepted_ids)
+            or not isinstance(rejected_items, list) or len(rejected_items) > 50):
+        return False, "Malformed receipt payload", [], []
+    clean_rejected = []
+    for entry in rejected_items:
+        if (not isinstance(entry, dict) or set(entry.keys()) != {"external", "status"}
+                or not isinstance(entry.get("external"), str)
+                or not (1 <= len(entry["external"]) <= 100)
+                or isinstance(entry.get("status"), bool)
+                or entry.get("status") not in _PERMANENT_STATUSES):
+            return False, "Malformed rejected entry", [], []
+        clean_rejected.append((entry["external"], int(entry["status"]), "Rejected by backend"))
+    if not accepted_ids and not clean_rejected:
+        return False, "Empty receipt", [], []
+    if isinstance(ts, bool) or isinstance(kv, bool):
+        return False, "Malformed receipt timestamp", [], []
     try:
         ts_int = int(ts)
         kv_int = int(kv)
     except (TypeError, ValueError):
-        return False, "Malformed receipt", []
-    if isinstance(ts, bool) or isinstance(kv, bool):
-        return False, "Malformed receipt", []
+        return False, "Malformed receipt timestamp", [], []
     stamp = float(time.time() if now_ts is None else now_ts)
     if abs(stamp - ts_int) > max_age:
-        return False, "Receipt expired", []
+        return False, "Receipt expired", [], []
     if not hmac.compare_digest(dev_id.encode(), str(creds["device_id"]).encode()):
-        return False, "Receipt device mismatch", []
+        return False, "Receipt device mismatch", [], []
     if not hmac.compare_digest(origin.encode(), str(creds["paired_origin"]).encode()):
-        return False, "Receipt origin mismatch", []
+        return False, "Receipt origin mismatch", [], []
     if kv_int != int(creds["key_version"]):
-        return False, "Receipt key version mismatch", []
-    ids = sorted(set(ext_ids))
-    canonical = f"{dev_id}|{origin}|{','.join(ids)}|{ts_int}|{kv_int}"
-    expected = hmac.new(str(creds["receipt_key"]).encode(), canonical.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected.encode(), sig.encode()):
-        return False, "Receipt signature invalid", []
-    return True, "ok", ids
+        return False, "Receipt key version mismatch", [], []
+    cred_pubkey = str(creds.get("receipt_public_key", ""))
+    if pinned_pubkey and not hmac.compare_digest(cred_pubkey.encode(), str(pinned_pubkey).encode()):
+        return False, "Pinned receipt key mismatch", [], []
+    active_pubkey = pinned_pubkey or cred_pubkey
+    try:
+        pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(active_pubkey))
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        pub.verify(bytes.fromhex(sig), canonical)
+    except (ValueError, InvalidSignature):
+        return False, "Receipt signature invalid", [], []
+    return True, "ok", sorted(set(accepted_ids)), clean_rejected
 
 
 def emit(queue: EventQueue, device_id: str, kind, layer, title, external=None, stamp=None, **fields):
@@ -577,7 +640,8 @@ def flush_direct(client, queue: EventQueue, now_ts=None) -> float:
 
 class BridgeState:
     def __init__(self, queue: EventQueue, creds: CredentialStore, device_id: str,
-                 config: dict, local_approval: str = None, clock=None, label: str = "Windows PC"):
+                 config: dict, local_approval: str = None, clock=None, label: str = "Windows PC",
+                 on_approval_code=None, on_paired=None):
         self.queue = queue
         self.creds = creds
         self.device_id = device_id
@@ -585,21 +649,45 @@ class BridgeState:
         self.config = config
         self.clock = clock or time.time
         self._lock = threading.RLock()
-        raw_approval = local_approval if local_approval is not None else secrets.token_urlsafe(9)
-        self._approval_hash = _digest(raw_approval)
-        self.initial_approval_code = raw_approval
+        self._on_approval_code = on_approval_code
+        self._on_paired = on_paired
         self._token_hash = None
         self._session_expires_ts = 0.0
         self._session_origin = None
+        self._pairing_pending = False
         self._rate_buckets = {}
         self.backoff_step = 0
         self.security_log = False
         self.defender_log = False
         self.last_heartbeat_ts = None
+        self._approval_hash = ""
+        self._approval_expires_ts = 0.0
+        self._approval_used = False
+        self.initial_approval_code = self.rotate_approval_code(local_approval, emit_callback=False)
+
+    def rotate_approval_code(self, explicit_code: str = None, emit_callback: bool = True) -> str:
+        code = explicit_code if explicit_code is not None else secrets.token_urlsafe(9)
+        ttl = int(self.config.get("approval_ttl", 300))
+        stamp = float(self.clock())
+        with self._lock:
+            self._approval_hash = _digest(code)
+            self._approval_expires_ts = stamp + ttl
+            self._approval_used = False
+        if emit_callback and self._on_approval_code:
+            self._on_approval_code(code, self._approval_expires_ts)
+        return code
 
     def clear_console_approval_ref(self):
         # Drop plaintext once printed on local startup so it does not linger in state.
         self.initial_approval_code = None
+
+    def ensure_fresh_approval_if_needed(self):
+        stamp = float(self.clock())
+        with self._lock:
+            session_active = bool(self._token_hash and self._session_expires_ts > stamp)
+            needs = self._approval_used or stamp >= self._approval_expires_ts
+        if not session_active and needs:
+            self.rotate_approval_code(emit_callback=True)
 
     def _consume_rate(self, bucket_key: str, limit: int, window: int):
         stamp = float(self.clock())
@@ -636,11 +724,14 @@ class BridgeState:
             dfd = self.defender_log
             hb = self.last_heartbeat_ts
         stats = self.queue.stats()
+        fp = public_key_fingerprint(creds["receipt_public_key"]) if creds else None
         return {
             "device_id": self.device_id,
             "label": self.label,
             "paired": bool(creds),
             "key_version": int(creds["key_version"]) if creds else None,
+            "receipt_key_fingerprint": fp,
+            "receipt_key_pinned": bool(self.config.get("receipt_public_key")),
             "session_active": session_active,
             "session_expires_at": sess_exp,
             "security_log": sec,
@@ -658,6 +749,7 @@ class BridgeState:
                 self._token_hash = None
                 self._session_expires_ts = 0.0
                 self._session_origin = None
+                self._pairing_pending = False
                 return 401, "Bridge session expired"
             if not hmac.compare_digest(_digest(token).encode(), self._token_hash.encode()):
                 return 403, "Invalid bridge token"
@@ -667,17 +759,22 @@ class BridgeState:
 
     def start_session(self, approval_code: str, origin: str):
         if not isinstance(approval_code, str) or not approval_code:
-            return 403, {"detail": "Invalid approval code"}
-        if not hmac.compare_digest(_digest(approval_code).encode(), self._approval_hash.encode()):
-            return 403, {"detail": "Invalid approval code"}
+            return 403, {"detail": "Invalid or expired approval code"}
         stamp = float(self.clock())
-        token = secrets.token_urlsafe(32)
-        sess_exp = stamp + self.config["session_ttl"]
-        creds = self._load_creds_safe()
         with self._lock:
+            if self._approval_used or stamp >= self._approval_expires_ts:
+                return 403, {"detail": "Invalid or expired approval code"}
+            if not hmac.compare_digest(_digest(approval_code).encode(), self._approval_hash.encode()):
+                return 403, {"detail": "Invalid or expired approval code"}
+            # Single-use: consume approval code atomically and allow exactly one /pair/complete call.
+            self._approval_used = True
+            token = secrets.token_urlsafe(32)
+            sess_exp = stamp + self.config["session_ttl"]
             self._token_hash = _digest(token)
             self._session_expires_ts = sess_exp
             self._session_origin = origin
+            self._pairing_pending = True
+        creds = self._load_creds_safe()
         return 200, {
             "device_id": self.device_id,
             "device_label": self.label,
@@ -690,9 +787,12 @@ class BridgeState:
     def complete_pairing(self, payload: dict, origin: str):
         if not isinstance(payload, dict):
             return 422, {"detail": "Invalid payload"}
+        with self._lock:
+            if not self._pairing_pending:
+                return 403, {"detail": "Fresh local approval required to update pairing"}
         dev_id = payload.get("device_id")
         kv = payload.get("key_version")
-        receipt_key = payload.get("receipt_key")
+        raw_pubkey = payload.get("receipt_public_key")
         paired_origin = payload.get("paired_origin")
         sess_exp = payload.get("session_expires_at")
         if dev_id != self.device_id:
@@ -701,21 +801,41 @@ class BridgeState:
             return 403, {"detail": "Origin mismatch"}
         if isinstance(kv, bool) or not isinstance(kv, int) or kv < 1:
             return 422, {"detail": "Invalid key version"}
-        if not isinstance(receipt_key, str) or not _HEX64_RE.fullmatch(receipt_key):
-            return 422, {"detail": "Invalid receipt key"}
+        try:
+            pubkey = validate_receipt_public_key(str(raw_pubkey or ""))
+        except ValueError:
+            return 422, {"detail": "Invalid receipt public key"}
+        if not pubkey:
+            return 422, {"detail": "Invalid receipt public key"}
+        pinned = self.config.get("receipt_public_key")
+        if pinned and not hmac.compare_digest(pubkey.encode(), pinned.encode()):
+            return 403, {"detail": "Receipt public key does not match pinned configuration"}
+        existing = self._load_creds_safe()
+        if existing and kv < int(existing["key_version"]):
+            return 409, {"detail": "Key version downgrade rejected"}
         stamp = float(self.clock())
         self.creds.save({
             "device_id": dev_id,
             "key_version": kv,
-            "receipt_key": receipt_key,
+            "receipt_public_key": pubkey,
             "paired_origin": paired_origin,
             "paired_ts": stamp,
             "label": self.label,
         })
-        if isinstance(sess_exp, (int, float)) and not isinstance(sess_exp, bool) and sess_exp > stamp:
-            with self._lock:
+        with self._lock:
+            self._pairing_pending = False
+            if isinstance(sess_exp, (int, float)) and not isinstance(sess_exp, bool) and sess_exp > stamp:
                 self._session_expires_ts = min(float(sess_exp), stamp + self.config["session_ttl"])
-        return 200, {"ok": True, "device_id": self.device_id, "key_version": kv, "status": "paired"}
+        fp = public_key_fingerprint(pubkey)
+        if self._on_paired:
+            self._on_paired(dev_id, kv, fp)
+        return 200, {
+            "ok": True,
+            "device_id": self.device_id,
+            "key_version": kv,
+            "receipt_key_fingerprint": fp,
+            "status": "paired",
+        }
 
     def acknowledge(self, payload: dict):
         if not isinstance(payload, dict):
@@ -728,27 +848,23 @@ class BridgeState:
         failed = 0
         receipt = payload.get("receipt")
         if receipt is not None:
-            ok, reason, matched_ids = verify_receipt(
-                receipt, creds, now_ts=stamp, max_age=self.config["receipt_max_age"]
+            ok, reason, accepted_ids, rejected_items = verify_receipt(
+                receipt,
+                creds,
+                pinned_pubkey=self.config.get("receipt_public_key"),
+                now_ts=stamp,
+                max_age=self.config["receipt_max_age"],
             )
             if not ok:
                 return 403, {"detail": reason}
-            acked = self.queue.mark_acked(matched_ids, now_ts=stamp)
-            self.queue.purge_acked(keep=200)
+            if accepted_ids:
+                acked = self.queue.mark_acked(accepted_ids, now_ts=stamp)
+                self.queue.purge_acked(keep=200)
+            if rejected_items:
+                failed = self.queue.mark_failed(rejected_items, now_ts=stamp)
             with self._lock:
                 self.backoff_step = 0
-        rejected = payload.get("rejected")
-        if isinstance(rejected, list):
-            permanent = []
-            for entry in rejected[:50]:
-                if not isinstance(entry, dict):
-                    continue
-                ext = entry.get("external")
-                code = entry.get("status")
-                if isinstance(ext, str) and 1 <= len(ext) <= 100 and code in _PERMANENT_STATUSES:
-                    permanent.append((ext, code, str(entry.get("detail", "Rejected"))))
-            if permanent:
-                failed = self.queue.mark_failed(permanent, now_ts=stamp)
+        # Unsigned browser-supplied rejected lists are ignored; only signed receipts mutate event status.
         retry_status = payload.get("retry_status")
         pending_ids = payload.get("pending_ids")
         if retry_status in _RETRY_STATUSES and isinstance(pending_ids, list):
@@ -766,6 +882,9 @@ class BridgeState:
             self._token_hash = None
             self._session_expires_ts = 0.0
             self._session_origin = None
+            self._pairing_pending = False
+        if self._on_approval_code:
+            self.rotate_approval_code(emit_callback=True)
         return 200, {"ok": True}
 
     def unpair(self):
@@ -773,7 +892,10 @@ class BridgeState:
             self._token_hash = None
             self._session_expires_ts = 0.0
             self._session_origin = None
+            self._pairing_pending = False
         self.creds.delete()
+        if self._on_approval_code:
+            self.rotate_approval_code(emit_callback=True)
         return 200, {"ok": True}
 
 
@@ -804,7 +926,29 @@ def create_bridge_server(state: BridgeState, host: str = None, port: int = None)
             host_part = f"[{bind_host}]" if ":" in bind_host else bind_host
             return f"{host_part}:{actual_port}"
 
+        def _drain_unread_post(self):
+            if self.command != "POST" or getattr(self, "_body_consumed", False):
+                return
+            self._body_consumed = True
+            if (self.headers.get("Transfer-Encoding") or "").strip():
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                return
+            drain = min(max(0, length), 131072)
+            while drain > 0:
+                try:
+                    chunk = self.rfile.read(min(8192, drain))
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                drain -= len(chunk)
+
         def _send_json(self, status_code: int, payload: dict, origin: str = None, extra_headers: dict = None):
+            if status_code >= 400:
+                self._drain_unread_post()
             self.close_connection = True
             body = json.dumps(payload, separators=(",", ":")).encode("utf-8") if payload is not None else b""
             self.send_response(status_code)
@@ -817,7 +961,6 @@ def create_bridge_server(state: BridgeState, host: str = None, port: int = None)
             self.send_header("Cache-Control", "no-store")
             if origin and origin in trusted:
                 self.send_header("Access-Control-Allow-Origin", origin)
-                self.send_header("Access-Control-Allow-Credentials", "false")
                 self.send_header("Access-Control-Allow-Private-Network", "true")
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                 self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Bridge-Token")
@@ -875,18 +1018,9 @@ def create_bridge_server(state: BridgeState, host: str = None, port: int = None)
                 self._send_json(400, {"detail": "Invalid Content-Length"}, origin=origin)
                 return None
             if length > max_body:
-                # Drain a small bounded prefix so loopback clients reliably read the 413 response on Windows.
-                drain = min(length, max(max_body * 8, 65536))
-                while drain > 0:
-                    try:
-                        chunk = self.rfile.read(min(8192, drain))
-                    except OSError:
-                        break
-                    if not chunk:
-                        break
-                    drain -= len(chunk)
                 self._send_json(413, {"detail": "Payload too large"}, origin=origin)
                 return None
+            self._body_consumed = True
             remaining = length
             chunks = []
             while remaining > 0:
@@ -986,12 +1120,25 @@ def main():
     server = None
     client = None
 
+    def print_approval(code, exp_ts):
+        ttl = max(0, int(exp_ts - time.time()))
+        print(f"Fresh single-use approval code (valid {ttl}s): {code}", flush=True)
+
+    def print_paired(device_id, kv, fp):
+        print(f"Paired device={device_id} key_version={kv} receipt_key_fingerprint={fp}", flush=True)
+
     if bridge_mode:
-        state = BridgeState(queue, creds, dev_id, cfg)
+        state = BridgeState(
+            queue, creds, dev_id, cfg,
+            on_approval_code=print_approval,
+            on_paired=print_paired,
+        )
         server = create_bridge_server(state)
         print("Sentinel local bridge listening on http://" + cfg["host"] + ":" + str(cfg["port"]), flush=True)
         print("Device ID:", dev_id, flush=True)
-        print("Local approval code (enter once in Monitoring to pair/reconnect):", state.initial_approval_code, flush=True)
+        print("Trusted origins:", ", ".join(sorted(cfg["trusted_origins"])), flush=True)
+        print("Receipt key pinned:", bool(cfg["receipt_public_key"]), flush=True)
+        print(f"Single-use approval code (valid {cfg['approval_ttl']}s): {state.initial_approval_code}", flush=True)
         state.clear_console_approval_ref()
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -1017,6 +1164,8 @@ def main():
     try:
         while True:
             try:
+                if state is not None:
+                    state.ensure_fresh_approval_if_needed()
                 security = logs(queue, dev_id, "Security", {4625: "login_failed", 4728: "privilege_change", 4732: "privilege_change"})
                 defender = logs(queue, dev_id, "Microsoft-Windows-Windows Defender/Operational", {1116: "defender_alert"})
                 pids = set(psutil.pids())
