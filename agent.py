@@ -1,39 +1,494 @@
-"""Local-only Windows collector. No packet payloads, command lines or credentials."""
+"""Local-only Windows collector and loopback bridge. No packet payloads, command lines or credentials."""
+from collections import Counter
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+import ctypes
 import hashlib
-import sys
+import hmac
+import ipaddress
 import json
 import os
 import random
+import re
+import secrets
 import sqlite3
 import subprocess
+import sys
+import tempfile
+import threading
 import time
 import uuid
-from pathlib import Path
+
 import httpx
 import psutil
-from collections import Counter
 
 ROOT = Path(__file__).resolve().parent
-bridge = "--bridge" in sys.argv
-if not bridge:
-    env = dict(line.strip().split("=",1) for line in (ROOT/".env").read_text(encoding="utf-8").splitlines()
-               if "=" in line and not line.strip().startswith("#"))
-device = hashlib.sha256(os.environ["COMPUTERNAME"].encode()).hexdigest()[:12]
-store = sqlite3.connect(":memory:" if bridge else ROOT/"agent.db")
-store.execute("create table if not exists queue(id text primary key, payload text)")
-store.execute("create table if not exists checkpoints(channel text primary key, record integer)")
-if not bridge:
-    client = httpx.Client(base_url=os.getenv("SENTINEL_URL","http://127.0.0.1:8080").rstrip("/"),
-                          headers={"X-Source-Key":env["SOURCE_KEY"]},trust_env=False,timeout=4)
+DEFAULT_TRUSTED_ORIGINS = (
+    "http://127.0.0.1:8000",
+    "http://localhost:8000",
+    "http://127.0.0.1:8080",
+    "http://localhost:8080",
+    "https://secure-net-blond.vercel.app",
+)
+_ORIGIN_RE = re.compile(r"^https?://[A-Za-z0-9.\-\[\]:]+$")
+_DEVICE_ID_RE = re.compile(r"^[a-f0-9]{12,64}$")
+_HEX64_RE = re.compile(r"^[a-f0-9]{64}$")
+_PERMANENT_STATUSES = frozenset({409, 413, 422})
+_RETRY_STATUSES = frozenset({429, 503})
+_ALLOWED_PATHS = {
+    "/status": "GET",
+    "/samples": "GET",
+    "/pair": "POST",
+    "/pair/complete": "POST",
+    "/ack": "POST",
+    "/disconnect": "POST",
+    "/unpair": "POST",
+}
 
-def emit(kind, layer, title, external=None, stamp=None, **fields):
-    body = dict(kind=kind, actor="host."+device, ip="127.0.0.1", target=title,
-                ts=stamp or time.time(), external=external or uuid.uuid4().hex,
-                context=dict(device=device, client="sentinel-windows", layer=layer, **fields))
-    store.execute("insert or ignore into queue values (?,?)",(body["external"],json.dumps(body)))
 
-def logs(channel, codes):
-    last = store.execute("select record from checkpoints where channel=?",(channel,)).fetchone()
+def _env_int(name, default, minimum, maximum):
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer for {name}") from exc
+    if not minimum <= value <= maximum:
+        raise ValueError(f"{name} must be between {minimum} and {maximum}")
+    return value
+
+
+def _env_float(name, default, minimum, maximum):
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid number for {name}") from exc
+    if not minimum <= value <= maximum:
+        raise ValueError(f"{name} must be between {minimum} and {maximum}")
+    return value
+
+
+def validate_loopback_host(host):
+    raw = (host or "").strip()
+    if raw.startswith("[") and raw.endswith("]"):
+        raw = raw[1:-1]
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError as exc:
+        raise ValueError("BRIDGE_HOST must be a loopback IP address (127.0.0.1 or ::1)") from exc
+    if not addr.is_loopback:
+        raise ValueError("BRIDGE_HOST must bind exclusively to a loopback address")
+    return str(addr)
+
+
+def parse_trusted_origins(raw=None):
+    source = os.getenv("BRIDGE_TRUSTED_ORIGINS", "") if raw is None else raw
+    if not source.strip():
+        return frozenset(DEFAULT_TRUSTED_ORIGINS)
+    origins = []
+    for entry in source.split(","):
+        origin = entry.strip()
+        if not origin:
+            continue
+        if "*" in origin or not _ORIGIN_RE.fullmatch(origin):
+            raise ValueError(f"Invalid BRIDGE_TRUSTED_ORIGINS entry: {origin}")
+        origins.append(origin)
+    if not origins:
+        raise ValueError("BRIDGE_TRUSTED_ORIGINS must contain at least one valid origin")
+    return frozenset(origins)
+
+
+def load_bridge_config():
+    return {
+        "host": validate_loopback_host(os.getenv("BRIDGE_HOST", "127.0.0.1")),
+        "port": _env_int("BRIDGE_PORT", 18761, 1024, 65535),
+        "trusted_origins": parse_trusted_origins(),
+        "timeout_seconds": _env_float("BRIDGE_TIMEOUT_SECONDS", 5.0, 0.5, 30.0),
+        "max_body_bytes": _env_int("BRIDGE_MAX_BODY_BYTES", 65536, 1024, 1048576),
+        "rate_limit": _env_int("BRIDGE_RATE_LIMIT", 60, 1, 1000),
+        "rate_window": _env_int("BRIDGE_RATE_WINDOW_SECONDS", 60, 1, 3600),
+        "pairing_rate_limit": _env_int("BRIDGE_PAIRING_RATE_LIMIT", 5, 1, 100),
+        "pairing_rate_window": _env_int("BRIDGE_PAIRING_RATE_WINDOW_SECONDS", 300, 10, 3600),
+        "session_ttl": _env_int("BRIDGE_SESSION_TTL_SECONDS", 3600, 60, 86400),
+        "max_batch": _env_int("BRIDGE_MAX_BATCH", 20, 1, 50),
+        "receipt_max_age": _env_int("BRIDGE_RECEIPT_MAX_AGE_SECONDS", 300, 30, 900),
+        "queue_max": _env_int("AGENT_QUEUE_MAX", 5000, 10, 100000),
+        "db_path": Path(os.getenv("AGENT_DB_PATH") or (ROOT / "agent.db")),
+        "cred_path": Path(os.getenv("AGENT_CRED_PATH") or (ROOT / "agent-creds.dpapi")),
+    }
+
+
+def _digest(value):
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _device_id():
+    name = os.environ.get("COMPUTERNAME") or os.uname().nodename if hasattr(os, "uname") else os.environ.get("COMPUTERNAME", "local")
+    return hashlib.sha256(name.encode("utf-8")).hexdigest()[:12]
+
+
+def _dpapi_protect(raw: bytes) -> bytes:
+    if os.name != "nt":
+        return raw
+    from ctypes import wintypes
+
+    class DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_byte))]
+
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    in_buf = ctypes.create_string_buffer(raw, len(raw))
+    in_blob = DATA_BLOB(len(raw), ctypes.cast(in_buf, ctypes.POINTER(ctypes.c_byte)))
+    out_blob = DATA_BLOB()
+    # CRYPTPROTECT_UI_FORBIDDEN = 0x1
+    if not crypt32.CryptProtectData(ctypes.byref(in_blob), "SentinelAgent", None, None, None, 0x1, ctypes.byref(out_blob)):
+        raise OSError("DPAPI CryptProtectData failed")
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        kernel32.LocalFree(out_blob.pbData)
+
+
+def _dpapi_unprotect(blob: bytes) -> bytes:
+    if os.name != "nt":
+        return blob
+    from ctypes import wintypes
+
+    class DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_byte))]
+
+    crypt32 = ctypes.windll.crypt32
+    kernel32 = ctypes.windll.kernel32
+    in_buf = ctypes.create_string_buffer(blob, len(blob))
+    in_blob = DATA_BLOB(len(blob), ctypes.cast(in_buf, ctypes.POINTER(ctypes.c_byte)))
+    out_blob = DATA_BLOB()
+    if not crypt32.CryptUnprotectData(ctypes.byref(in_blob), None, None, None, None, 0x1, ctypes.byref(out_blob)):
+        raise OSError("DPAPI CryptUnprotectData failed")
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        kernel32.LocalFree(out_blob.pbData)
+
+
+def _restrict_file_mode(path: Path):
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+class CredentialStore:
+    """Stores persistent device pairing credentials using Windows DPAPI (0600 file on POSIX)."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._lock = threading.RLock()
+
+    def exists(self) -> bool:
+        with self._lock:
+            return self.path.is_file()
+
+    def save(self, data: dict):
+        required = {"device_id", "key_version", "receipt_key", "paired_origin", "paired_ts"}
+        if not required.issubset(data):
+            raise ValueError("Missing credential fields")
+        if not _DEVICE_ID_RE.fullmatch(str(data["device_id"])):
+            raise ValueError("Invalid device_id")
+        if not _HEX64_RE.fullmatch(str(data["receipt_key"])):
+            raise ValueError("Invalid receipt_key")
+        # Never persist short-lived browser bridge tokens.
+        clean = {
+            "device_id": str(data["device_id"]),
+            "key_version": int(data["key_version"]),
+            "receipt_key": str(data["receipt_key"]),
+            "paired_origin": str(data["paired_origin"]),
+            "paired_ts": float(data["paired_ts"]),
+            "label": str(data.get("label", "Windows PC"))[:64],
+        }
+        protected = _dpapi_protect(json.dumps(clean, separators=(",", ":")).encode("utf-8"))
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(dir=str(self.path.parent), prefix=".cred-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(protected)
+                _restrict_file_mode(Path(tmp_name))
+                os.replace(tmp_name, self.path)
+                _restrict_file_mode(self.path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+
+    def load(self):
+        with self._lock:
+            if not self.path.is_file():
+                return None
+            raw = self.path.read_bytes()
+        data = json.loads(_dpapi_unprotect(raw).decode("utf-8"))
+        if (not isinstance(data, dict)
+                or not _DEVICE_ID_RE.fullmatch(str(data.get("device_id", "")))
+                or not _HEX64_RE.fullmatch(str(data.get("receipt_key", "")))):
+            raise ValueError("Corrupted credential store")
+        return data
+
+    def delete(self):
+        with self._lock:
+            if self.path.exists():
+                self.path.unlink()
+
+
+class EventQueue:
+    """Durable SQLite event queue shared by direct collector and local bridge modes."""
+
+    def __init__(self, db_path: Path, max_size: int = 5000):
+        self.db_path = Path(db_path)
+        self.max_size = max(10, int(max_size))
+        self._lock = threading.RLock()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=15.0)
+        _restrict_file_mode(self.db_path)
+        with self._lock:
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA busy_timeout=15000")
+            self.conn.execute("CREATE TABLE IF NOT EXISTS queue(id TEXT PRIMARY KEY, payload TEXT NOT NULL)")
+            self.conn.execute("CREATE TABLE IF NOT EXISTS checkpoints(channel TEXT PRIMARY KEY, record INTEGER)")
+            self.conn.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            cols = {row[1] for row in self.conn.execute("PRAGMA table_info(queue)").fetchall()}
+            migrations = [
+                ("status", "TEXT NOT NULL DEFAULT 'pending'"),
+                ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("created_ts", "REAL NOT NULL DEFAULT 0"),
+                ("last_attempt_ts", "REAL"),
+                ("next_retry_ts", "REAL NOT NULL DEFAULT 0"),
+                ("acked_ts", "REAL"),
+                ("last_error", "TEXT"),
+            ]
+            for name, ddl in migrations:
+                if name not in cols:
+                    self.conn.execute(f"ALTER TABLE queue ADD COLUMN {name} {ddl}")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_queue_status_retry ON queue(status, next_retry_ts)")
+            self.conn.commit()
+
+    def close(self):
+        with self._lock:
+            self.conn.close()
+
+    def _get_meta_int(self, key: str, default: int = 0) -> int:
+        row = self.conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        try:
+            return int(row[0]) if row else default
+        except (TypeError, ValueError):
+            return default
+
+    def _get_meta_float(self, key: str):
+        row = self.conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        try:
+            return float(row[0]) if row else None
+        except (TypeError, ValueError):
+            return None
+
+    def _set_meta(self, key: str, value):
+        self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, str(value)))
+
+    def get_checkpoint(self, channel: str):
+        with self._lock:
+            row = self.conn.execute("SELECT record FROM checkpoints WHERE channel=?", (channel,)).fetchone()
+            return row[0] if row else None
+
+    def set_checkpoint(self, channel: str, record: int):
+        with self._lock:
+            self.conn.execute("INSERT OR REPLACE INTO checkpoints(channel, record) VALUES (?, ?)", (channel, int(record)))
+            self.conn.commit()
+
+    def enqueue(self, body: dict, created_ts=None) -> bool:
+        ext_id = str(body["external"])
+        stamp = float(time.time() if created_ts is None else created_ts)
+        with self._lock:
+            if self.conn.execute("SELECT 1 FROM queue WHERE id=?", (ext_id,)).fetchone():
+                return True
+            total = self.conn.execute("SELECT COUNT(*) FROM queue").fetchone()[0]
+            if total >= self.max_size:
+                need = total - self.max_size + 1
+                self.conn.execute(
+                    "DELETE FROM queue WHERE id IN ("
+                    "SELECT id FROM queue WHERE status='acked' ORDER BY acked_ts, rowid LIMIT ?)",
+                    (need,),
+                )
+                total = self.conn.execute("SELECT COUNT(*) FROM queue").fetchone()[0]
+            if total >= self.max_size:
+                overflow = self._get_meta_int("overflow_count") + 1
+                self._set_meta("overflow_count", overflow)
+                self.conn.commit()
+                return False
+            self.conn.execute(
+                "INSERT OR IGNORE INTO queue(id, payload, status, retry_count, created_ts, next_retry_ts) "
+                "VALUES (?, ?, 'pending', 0, ?, 0)",
+                (ext_id, json.dumps(body), stamp),
+            )
+            self.conn.commit()
+            return True
+
+    def due_batch(self, limit: int = 20, now_ts=None) -> list:
+        stamp = float(time.time() if now_ts is None else now_ts)
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT payload FROM queue WHERE status='pending' AND next_retry_ts <= ? "
+                "ORDER BY created_ts, rowid LIMIT ?",
+                (stamp, int(limit)),
+            ).fetchall()
+        return [json.loads(r[0]) for r in rows]
+
+    def mark_acked(self, external_ids, now_ts=None) -> int:
+        stamp = float(time.time() if now_ts is None else now_ts)
+        ids = [str(x) for x in set(external_ids) if isinstance(x, str) and x]
+        if not ids:
+            return 0
+        with self._lock:
+            changed = 0
+            for i in range(0, len(ids), 200):
+                chunk = ids[i:i + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = self.conn.execute(
+                    f"UPDATE queue SET status='acked', acked_ts=?, last_error=NULL "
+                    f"WHERE id IN ({placeholders}) AND status != 'acked'",
+                    [stamp, *chunk],
+                )
+                changed += cur.rowcount
+            self._set_meta("last_sync_ts", stamp)
+            self.conn.commit()
+        return changed
+
+    def mark_failed(self, items, now_ts=None) -> int:
+        stamp = float(time.time() if now_ts is None else now_ts)
+        changed = 0
+        with self._lock:
+            for item in items:
+                ext_id, code, detail = item
+                cur = self.conn.execute(
+                    "UPDATE queue SET status='failed', last_attempt_ts=?, retry_count=retry_count+1, last_error=? "
+                    "WHERE id=? AND status != 'acked'",
+                    (stamp, f"HTTP {int(code)}: {str(detail)[:120]}", str(ext_id)),
+                )
+                changed += cur.rowcount
+            self.conn.commit()
+        return changed
+
+    def schedule_retry(self, external_ids, wait_seconds: float, now_ts=None, error: str = "retry") -> int:
+        stamp = float(time.time() if now_ts is None else now_ts)
+        nxt = stamp + max(0.0, min(300.0, float(wait_seconds)))
+        ids = [str(x) for x in set(external_ids) if isinstance(x, str) and x]
+        if not ids:
+            return 0
+        changed = 0
+        with self._lock:
+            for i in range(0, len(ids), 200):
+                chunk = ids[i:i + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = self.conn.execute(
+                    f"UPDATE queue SET retry_count=retry_count+1, last_attempt_ts=?, next_retry_ts=?, last_error=? "
+                    f"WHERE id IN ({placeholders}) AND status='pending'",
+                    [stamp, nxt, str(error)[:120], *chunk],
+                )
+                changed += cur.rowcount
+            self.conn.commit()
+        return changed
+
+    def purge_acked(self, keep: int = 200):
+        with self._lock:
+            self.conn.execute(
+                "DELETE FROM queue WHERE status='acked' AND id NOT IN ("
+                "SELECT id FROM queue WHERE status='acked' ORDER BY acked_ts DESC, rowid DESC LIMIT ?)",
+                (int(keep),),
+            )
+            self.conn.commit()
+
+    def stats(self) -> dict:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT status, COUNT(*), COALESCE(SUM(retry_count), 0) FROM queue GROUP BY status"
+            ).fetchall()
+            counts = {"pending": 0, "failed": 0, "acked": 0}
+            retries = 0
+            for st, cnt, ret in rows:
+                counts[st] = int(cnt)
+                retries += int(ret or 0)
+            overflow = self._get_meta_int("overflow_count")
+            last_sync = self._get_meta_float("last_sync_ts")
+        return {
+            "pending_count": counts.get("pending", 0),
+            "failed_count": counts.get("failed", 0),
+            "acked_count": counts.get("acked", 0),
+            "retry_count": retries,
+            "overflow_count": overflow,
+            "queue_capacity": self.max_size,
+            "last_sync_ts": last_sync,
+        }
+
+
+def verify_receipt(receipt, creds, now_ts=None, max_age: int = 300):
+    if not isinstance(receipt, dict):
+        return False, "Missing receipt", []
+    if not isinstance(creds, dict):
+        return False, "Device not paired", []
+    dev_id = receipt.get("device_id")
+    origin = receipt.get("origin")
+    ext_ids = receipt.get("external_ids")
+    ts = receipt.get("ts")
+    kv = receipt.get("key_version")
+    sig = receipt.get("sig")
+    if (not isinstance(dev_id, str) or not isinstance(origin, str)
+            or not isinstance(sig, str) or not _HEX64_RE.fullmatch(sig)
+            or not isinstance(ext_ids, list) or not (1 <= len(ext_ids) <= 50)
+            or not all(isinstance(x, str) and 1 <= len(x) <= 100 for x in ext_ids)):
+        return False, "Malformed receipt", []
+    try:
+        ts_int = int(ts)
+        kv_int = int(kv)
+    except (TypeError, ValueError):
+        return False, "Malformed receipt", []
+    if isinstance(ts, bool) or isinstance(kv, bool):
+        return False, "Malformed receipt", []
+    stamp = float(time.time() if now_ts is None else now_ts)
+    if abs(stamp - ts_int) > max_age:
+        return False, "Receipt expired", []
+    if not hmac.compare_digest(dev_id.encode(), str(creds["device_id"]).encode()):
+        return False, "Receipt device mismatch", []
+    if not hmac.compare_digest(origin.encode(), str(creds["paired_origin"]).encode()):
+        return False, "Receipt origin mismatch", []
+    if kv_int != int(creds["key_version"]):
+        return False, "Receipt key version mismatch", []
+    ids = sorted(set(ext_ids))
+    canonical = f"{dev_id}|{origin}|{','.join(ids)}|{ts_int}|{kv_int}"
+    expected = hmac.new(str(creds["receipt_key"]).encode(), canonical.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected.encode(), sig.encode()):
+        return False, "Receipt signature invalid", []
+    return True, "ok", ids
+
+
+def emit(queue: EventQueue, device_id: str, kind, layer, title, external=None, stamp=None, **fields):
+    body = dict(
+        kind=kind,
+        actor="host." + device_id,
+        ip="127.0.0.1",
+        target=title,
+        ts=stamp or time.time(),
+        external=external or uuid.uuid4().hex,
+        context=dict(device=device_id, client="sentinel-windows", layer=layer, **fields),
+    )
+    return queue.enqueue(body, created_ts=body["ts"])
+
+
+def logs(queue: EventQueue, device_id: str, channel, codes):
+    last = queue.get_checkpoint(channel)
     script = """
     $ErrorActionPreference='Stop'
     $channel='CHANNEL'
@@ -48,134 +503,575 @@ def logs(channel, codes):
     } catch { if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw } }
     if ($items.Count -eq 100) { $end=$items[-1].record }
     @{items=$items; high=$end} | ConvertTo-Json -Compress -Depth 4
-    """.replace("CHANNEL",channel).replace("STARTID",str(last[0]) if last else "$end").replace("CODES"," or ".join("EventID="+str(n) for n in codes))
+    """.replace("CHANNEL", channel).replace("STARTID", str(last) if last is not None else "$end").replace(
+        "CODES", " or ".join("EventID=" + str(n) for n in codes)
+    )
     try:
-        result=json.loads(subprocess.check_output(["powershell.exe","-NoProfile","-NonInteractive","-Command",script],
-            stderr=subprocess.DEVNULL,timeout=10,creationflags=subprocess.CREATE_NO_WINDOW))
-    except (subprocess.SubprocessError,ValueError):
+        result = json.loads(
+            subprocess.check_output(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+        )
+    except (subprocess.SubprocessError, ValueError, OSError):
         return False
     for row in result["items"]:
-        emit(codes[row["id"]],"host","Windows event "+str(row["id"]),
-             f'{device}-{row["id"]}-{row["record"]}-{row["stamp"]}',row["stamp"]/1000)
-    store.execute("insert or replace into checkpoints values (?,?)",(channel,result["high"]))
+        emit(
+            queue,
+            device_id,
+            codes[row["id"]],
+            "host",
+            "Windows event " + str(row["id"]),
+            f'{device_id}-{row["id"]}-{row["record"]}-{row["stamp"]}',
+            row["stamp"] / 1000,
+        )
+    queue.set_checkpoint(channel, result["high"])
     return True
+
+
+def _retry_delay(retry_after_header, step: int, rng=None) -> float:
+    try:
+        header_wait = float(retry_after_header) if retry_after_header not in (None, "") else 0.0
+    except (TypeError, ValueError):
+        header_wait = 0.0
+    if header_wait < 0:
+        header_wait = 0.0
+    jitter = (rng or random).uniform(0.0, 1.0)
+    return min(60.0, max(header_wait, float(2 ** min(max(0, step), 5)))) + jitter
+
 
 _backoff_step = 0
 
-def _retry_delay(response):
-    global _backoff_step
-    raw = response.headers.get("Retry-After", "")
-    try:
-        header_wait = float(raw)
-    except ValueError:
-        header_wait = 0.0
-    wait = min(60.0, max(header_wait, float(2 ** min(_backoff_step, 5)))) + random.uniform(0.0, 1.0)
-    _backoff_step = min(_backoff_step + 1, 6)
-    return wait
 
-def flush():
+def flush_direct(client, queue: EventQueue, now_ts=None) -> float:
     global _backoff_step
-    if bridge:
-        store.execute("delete from queue where rowid not in (select rowid from queue order by rowid desc limit 500)")
-        store.commit()
-        return 0.0
-    for key,payload in store.execute("select id,payload from queue order by rowid limit 200").fetchall():
-        response=client.post("/api/events",json=json.loads(payload))
-        if response.status_code in (429, 503):
-            delay = _retry_delay(response)
+    stamp = float(time.time() if now_ts is None else now_ts)
+    batch = queue.due_batch(limit=200, now_ts=stamp)
+    for item in batch:
+        key = item["external"]
+        response = client.post("/api/events", json=item)
+        if response.status_code in _RETRY_STATUSES:
+            delay = _retry_delay(response.headers.get("Retry-After", ""), _backoff_step)
+            _backoff_step = min(_backoff_step + 1, 6)
+            queue.schedule_retry([key], delay, now_ts=stamp, error=f"HTTP {response.status_code}")
             print("Rate limited or busy; retrying in", round(delay, 1), "s", flush=True)
             return delay
+        if response.status_code in (401, 403):
+            delay = _retry_delay(response.headers.get("Retry-After", "30"), _backoff_step)
+            _backoff_step = min(_backoff_step + 1, 6)
+            queue.schedule_retry([key], delay, now_ts=stamp, error=f"HTTP {response.status_code} auth")
+            print("Authentication rejected by backend; HTTP", response.status_code, flush=True)
+            return delay
+        if response.status_code in _PERMANENT_STATUSES:
+            queue.mark_failed([(key, response.status_code, "Rejected by backend")], now_ts=stamp)
+            print("Event rejected permanently; HTTP", response.status_code, flush=True)
+            continue
         response.raise_for_status()
         _backoff_step = 0
-        store.execute("delete from queue where id=?",(key,))
-        store.commit()
+        queue.mark_acked([key], now_ts=stamp)
+    queue.purge_acked(keep=200)
     return 0.0
 
-def serve():
-    from http.server import BaseHTTPRequestHandler, HTTPServer
-    origin="https://secure-net-blond.vercel.app"
+
+class BridgeState:
+    def __init__(self, queue: EventQueue, creds: CredentialStore, device_id: str,
+                 config: dict, local_approval: str = None, clock=None, label: str = "Windows PC"):
+        self.queue = queue
+        self.creds = creds
+        self.device_id = device_id
+        self.label = str(label)[:64]
+        self.config = config
+        self.clock = clock or time.time
+        self._lock = threading.RLock()
+        raw_approval = local_approval if local_approval is not None else secrets.token_urlsafe(9)
+        self._approval_hash = _digest(raw_approval)
+        self.initial_approval_code = raw_approval
+        self._token_hash = None
+        self._session_expires_ts = 0.0
+        self._session_origin = None
+        self._rate_buckets = {}
+        self.backoff_step = 0
+        self.security_log = False
+        self.defender_log = False
+        self.last_heartbeat_ts = None
+
+    def clear_console_approval_ref(self):
+        # Drop plaintext once printed on local startup so it does not linger in state.
+        self.initial_approval_code = None
+
+    def _consume_rate(self, bucket_key: str, limit: int, window: int):
+        stamp = float(self.clock())
+        with self._lock:
+            if len(self._rate_buckets) > 256:
+                expired = [k for k, v in self._rate_buckets.items() if v["expires"] <= stamp]
+                for k in expired:
+                    del self._rate_buckets[k]
+                while len(self._rate_buckets) > 256:
+                    oldest = min(self._rate_buckets.items(), key=lambda kv: kv[1]["expires"])[0]
+                    del self._rate_buckets[oldest]
+            entry = self._rate_buckets.get(bucket_key)
+            if not entry or entry["expires"] <= stamp:
+                self._rate_buckets[bucket_key] = {"hits": 1, "expires": stamp + window}
+                return True, 0
+            entry["hits"] += 1
+            if entry["hits"] > limit:
+                return False, max(1, int(entry["expires"] - stamp + 0.999))
+            return True, 0
+
+    def _load_creds_safe(self):
+        try:
+            return self.creds.load()
+        except (OSError, ValueError):
+            return None
+
+    def snapshot(self) -> dict:
+        stamp = float(self.clock())
+        creds = self._load_creds_safe()
+        with self._lock:
+            session_active = bool(self._token_hash and self._session_expires_ts > stamp)
+            sess_exp = self._session_expires_ts if session_active else None
+            sec = self.security_log
+            dfd = self.defender_log
+            hb = self.last_heartbeat_ts
+        stats = self.queue.stats()
+        return {
+            "device_id": self.device_id,
+            "label": self.label,
+            "paired": bool(creds),
+            "key_version": int(creds["key_version"]) if creds else None,
+            "session_active": session_active,
+            "session_expires_at": sess_exp,
+            "security_log": sec,
+            "defender_log": dfd,
+            "last_heartbeat_ts": hb,
+            **stats,
+        }
+
+    def verify_token(self, token: str, origin: str):
+        stamp = float(self.clock())
+        if not token:
+            return 401, "Bridge authorization required"
+        with self._lock:
+            if not self._token_hash or self._session_expires_ts <= stamp:
+                self._token_hash = None
+                self._session_expires_ts = 0.0
+                self._session_origin = None
+                return 401, "Bridge session expired"
+            if not hmac.compare_digest(_digest(token).encode(), self._token_hash.encode()):
+                return 403, "Invalid bridge token"
+            if self._session_origin and origin != self._session_origin:
+                return 403, "Origin mismatch for active bridge session"
+        return 200, "ok"
+
+    def start_session(self, approval_code: str, origin: str):
+        if not isinstance(approval_code, str) or not approval_code:
+            return 403, {"detail": "Invalid approval code"}
+        if not hmac.compare_digest(_digest(approval_code).encode(), self._approval_hash.encode()):
+            return 403, {"detail": "Invalid approval code"}
+        stamp = float(self.clock())
+        token = secrets.token_urlsafe(32)
+        sess_exp = stamp + self.config["session_ttl"]
+        creds = self._load_creds_safe()
+        with self._lock:
+            self._token_hash = _digest(token)
+            self._session_expires_ts = sess_exp
+            self._session_origin = origin
+        return 200, {
+            "device_id": self.device_id,
+            "device_label": self.label,
+            "bridge_token": token,
+            "session_expires_at": sess_exp,
+            "paired": bool(creds),
+            "key_version": int(creds["key_version"]) if creds else None,
+        }
+
+    def complete_pairing(self, payload: dict, origin: str):
+        if not isinstance(payload, dict):
+            return 422, {"detail": "Invalid payload"}
+        dev_id = payload.get("device_id")
+        kv = payload.get("key_version")
+        receipt_key = payload.get("receipt_key")
+        paired_origin = payload.get("paired_origin")
+        sess_exp = payload.get("session_expires_at")
+        if dev_id != self.device_id:
+            return 403, {"detail": "Device mismatch"}
+        if paired_origin != origin:
+            return 403, {"detail": "Origin mismatch"}
+        if isinstance(kv, bool) or not isinstance(kv, int) or kv < 1:
+            return 422, {"detail": "Invalid key version"}
+        if not isinstance(receipt_key, str) or not _HEX64_RE.fullmatch(receipt_key):
+            return 422, {"detail": "Invalid receipt key"}
+        stamp = float(self.clock())
+        self.creds.save({
+            "device_id": dev_id,
+            "key_version": kv,
+            "receipt_key": receipt_key,
+            "paired_origin": paired_origin,
+            "paired_ts": stamp,
+            "label": self.label,
+        })
+        if isinstance(sess_exp, (int, float)) and not isinstance(sess_exp, bool) and sess_exp > stamp:
+            with self._lock:
+                self._session_expires_ts = min(float(sess_exp), stamp + self.config["session_ttl"])
+        return 200, {"ok": True, "device_id": self.device_id, "key_version": kv, "status": "paired"}
+
+    def acknowledge(self, payload: dict):
+        if not isinstance(payload, dict):
+            return 422, {"detail": "Invalid payload"}
+        creds = self._load_creds_safe()
+        if not creds:
+            return 403, {"detail": "Device not paired"}
+        stamp = float(self.clock())
+        acked = 0
+        failed = 0
+        receipt = payload.get("receipt")
+        if receipt is not None:
+            ok, reason, matched_ids = verify_receipt(
+                receipt, creds, now_ts=stamp, max_age=self.config["receipt_max_age"]
+            )
+            if not ok:
+                return 403, {"detail": reason}
+            acked = self.queue.mark_acked(matched_ids, now_ts=stamp)
+            self.queue.purge_acked(keep=200)
+            with self._lock:
+                self.backoff_step = 0
+        rejected = payload.get("rejected")
+        if isinstance(rejected, list):
+            permanent = []
+            for entry in rejected[:50]:
+                if not isinstance(entry, dict):
+                    continue
+                ext = entry.get("external")
+                code = entry.get("status")
+                if isinstance(ext, str) and 1 <= len(ext) <= 100 and code in _PERMANENT_STATUSES:
+                    permanent.append((ext, code, str(entry.get("detail", "Rejected"))))
+            if permanent:
+                failed = self.queue.mark_failed(permanent, now_ts=stamp)
+        retry_status = payload.get("retry_status")
+        pending_ids = payload.get("pending_ids")
+        if retry_status in _RETRY_STATUSES and isinstance(pending_ids, list):
+            clean_ids = [x for x in pending_ids[:50] if isinstance(x, str) and 1 <= len(x) <= 100]
+            if clean_ids:
+                with self._lock:
+                    step = self.backoff_step
+                    self.backoff_step = min(self.backoff_step + 1, 6)
+                delay = _retry_delay(payload.get("retry_after"), step)
+                self.queue.schedule_retry(clean_ids, delay, now_ts=stamp, error=f"HTTP {retry_status}")
+        return 200, {"ok": True, "acked": acked, "failed": failed, **self.queue.stats()}
+
+    def disconnect(self):
+        with self._lock:
+            self._token_hash = None
+            self._session_expires_ts = 0.0
+            self._session_origin = None
+        return 200, {"ok": True}
+
+    def unpair(self):
+        with self._lock:
+            self._token_hash = None
+            self._session_expires_ts = 0.0
+            self._session_origin = None
+        self.creds.delete()
+        return 200, {"ok": True}
+
+
+class _BridgeHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = os.name != "nt"
+    daemon_threads = True
+
+
+def create_bridge_server(state: BridgeState, host: str = None, port: int = None):
+    bind_host = validate_loopback_host(state.config["host"] if host is None else host)
+    bind_port = state.config["port"] if port is None else int(port)
+    timeout_s = float(state.config["timeout_seconds"])
+    max_body = int(state.config["max_body_bytes"])
+    trusted = state.config["trusted_origins"]
+
     class Handler(BaseHTTPRequestHandler):
-        def respond(self, preflight=False):
-            if (self.headers.get("Host")!="127.0.0.1:18761" or self.headers.get("Origin")!=origin
-                    or self.path!="/samples"):
-                return self.send_error(403)
-            body=b""
-            if not preflight:
-                if self.headers.get("X-Sentinel")!="1":
-                    return self.send_error(403)
-                for key in self.headers.get("X-Ack","").split(",")[:20]:
-                    store.execute("delete from queue where id=?",(key,))
-                store.commit()
-                body=json.dumps([json.loads(row[0]) for row in store.execute(
-                    "select payload from queue order by rowid limit 20")]).encode()
-            self.send_response(200)
-            self.send_header("Access-Control-Allow-Origin",origin)
-            self.send_header("Access-Control-Allow-Headers","X-Sentinel, X-Ack")
-            self.send_header("Access-Control-Allow-Methods","GET")
-            self.send_header("Access-Control-Allow-Private-Network","true")
-            self.send_header("Cache-Control","no-store")
-            self.send_header("Content-Type","application/json")
+        timeout = timeout_s
+        protocol_version = "HTTP/1.1"
+
+        def version_string(self):
+            return ""
+
+        def log_message(self, format, *args):
+            return
+
+        def _expected_host(self):
+            actual_port = self.server.server_address[1]
+            host_part = f"[{bind_host}]" if ":" in bind_host else bind_host
+            return f"{host_part}:{actual_port}"
+
+        def _send_json(self, status_code: int, payload: dict, origin: str = None, extra_headers: dict = None):
+            self.close_connection = True
+            body = json.dumps(payload, separators=(",", ":")).encode("utf-8") if payload is not None else b""
+            self.send_response(status_code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cache-Control", "no-store")
+            if origin and origin in trusted:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Access-Control-Allow-Credentials", "false")
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Bridge-Token")
+                self.send_header("Vary", "Origin")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, str(v))
             self.end_headers()
-            self.wfile.write(body)
+            if body:
+                self.wfile.write(body)
+
+        def _gate(self, method: str):
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            if host_hdr != self._expected_host().lower():
+                self._send_json(403, {"detail": "Invalid Host header"})
+                return None, None
+            origin = (self.headers.get("Origin") or "").strip()
+            if not origin or origin not in trusted:
+                self._send_json(403, {"detail": "Untrusted origin"})
+                return None, None
+            path = urlparse(self.path).path
+            if path not in _ALLOWED_PATHS:
+                self._send_json(404, {"detail": "Not found"}, origin=origin)
+                return None, None
+            if method != "OPTIONS" and _ALLOWED_PATHS[path] != method:
+                self._send_json(405, {"detail": "Method not allowed"}, origin=origin)
+                return None, None
+            if path in ("/pair", "/pair/complete") and method == "POST":
+                ok, wait = state._consume_rate(
+                    f"pair:{origin}", state.config["pairing_rate_limit"], state.config["pairing_rate_window"]
+                )
+            else:
+                ok, wait = state._consume_rate(
+                    f"api:{path}:{origin}", state.config["rate_limit"], state.config["rate_window"]
+                )
+            if not ok:
+                self._send_json(429, {"detail": "Too many requests"}, origin=origin, extra_headers={"Retry-After": wait})
+                return None, None
+            return path, origin
+
+        def _read_json_body(self, origin: str):
+            te = (self.headers.get("Transfer-Encoding") or "").strip().lower()
+            if te:
+                self._send_json(400, {"detail": "Unsupported Transfer-Encoding"}, origin=origin)
+                return None
+            cl_raw = self.headers.get("Content-Length")
+            if cl_raw is None:
+                return {}
+            try:
+                length = int(cl_raw)
+            except ValueError:
+                self._send_json(400, {"detail": "Invalid Content-Length"}, origin=origin)
+                return None
+            if length < 0:
+                self._send_json(400, {"detail": "Invalid Content-Length"}, origin=origin)
+                return None
+            if length > max_body:
+                # Drain a small bounded prefix so loopback clients reliably read the 413 response on Windows.
+                drain = min(length, max(max_body * 8, 65536))
+                while drain > 0:
+                    try:
+                        chunk = self.rfile.read(min(8192, drain))
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    drain -= len(chunk)
+                self._send_json(413, {"detail": "Payload too large"}, origin=origin)
+                return None
+            remaining = length
+            chunks = []
+            while remaining > 0:
+                chunk = self.rfile.read(min(8192, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            raw = b"".join(chunks)
+            if len(raw) > max_body:
+                self._send_json(413, {"detail": "Payload too large"}, origin=origin)
+                return None
+            if not raw:
+                return {}
+            try:
+                return json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                self._send_json(422, {"detail": "Invalid JSON"}, origin=origin)
+                return None
+
         def do_OPTIONS(self):
-            self.respond(True)
+            path, origin = self._gate("OPTIONS")
+            if not path:
+                return
+            self._send_json(204, None, origin=origin)
+
         def do_GET(self):
-            self.respond()
-    server=HTTPServer(("127.0.0.1",18761),Handler)
-    server.timeout=1
+            path, origin = self._gate("GET")
+            if not path:
+                return
+            code, msg = state.verify_token((self.headers.get("X-Bridge-Token") or "").strip(), origin)
+            if code != 200:
+                self._send_json(code, {"detail": msg}, origin=origin)
+                return
+            snap = state.snapshot()
+            if path == "/status":
+                self._send_json(200, snap, origin=origin)
+                return
+            # Strictly read-only: never deletes or mutates queue rows.
+            events_out = state.queue.due_batch(limit=state.config["max_batch"], now_ts=state.clock())
+            self._send_json(200, {"events": events_out, "status": snap}, origin=origin)
+
+        def do_POST(self):
+            path, origin = self._gate("POST")
+            if not path:
+                return
+            try:
+                if path == "/pair":
+                    body = self._read_json_body(origin)
+                    if body is None:
+                        return
+                    code, resp = state.start_session(body.get("approval_code", ""), origin)
+                    self._send_json(code, resp, origin=origin)
+                    return
+                auth_code, auth_msg = state.verify_token((self.headers.get("X-Bridge-Token") or "").strip(), origin)
+                if auth_code != 200:
+                    self._send_json(auth_code, {"detail": auth_msg}, origin=origin)
+                    return
+                body = self._read_json_body(origin)
+                if body is None:
+                    return
+                if path == "/pair/complete":
+                    code, resp = state.complete_pairing(body, origin)
+                elif path == "/ack":
+                    code, resp = state.acknowledge(body)
+                elif path == "/disconnect":
+                    code, resp = state.disconnect()
+                else:
+                    code, resp = state.unpair()
+                self._send_json(code, resp, origin=origin)
+            except (OSError, ValueError, sqlite3.Error):
+                self._send_json(500, {"detail": "Bridge error"}, origin=origin)
+
+        def do_PUT(self):
+            self._gate("PUT")
+
+        def do_DELETE(self):
+            self._gate("DELETE")
+
+        def do_PATCH(self):
+            self._gate("PATCH")
+
+    server = _BridgeHTTPServer((bind_host, bind_port), Handler)
+    server.timeout = timeout_s
     return server
+
 
 def main():
     import msvcrt
-    server=serve() if bridge else None
-    guard=open(ROOT/("agent-bridge.lock" if bridge else "agent.lock"),"a+b")
-    msvcrt.locking(guard.fileno(),msvcrt.LK_NBLCK,1)
-    old=set(psutil.pids())
-    net=psutil.net_io_counters()
-    previous=time.monotonic()
-    sockets={}
-    while True:
-        try:
-            security=logs("Security",{4625:"login_failed",4728:"privilege_change",4732:"privilege_change"})
-            defender=logs("Microsoft-Windows-Windows Defender/Operational",{1116:"defender_alert"})
-            pids=set(psutil.pids())
-            current=psutil.net_io_counters()
-            live=[c for c in psutil.net_connections("tcp") if c.raddr and c.status=="ESTABLISHED"]
-            peers=[c.raddr for c in live]
-            tick=time.monotonic()
-            current_sockets={(c.pid,c.laddr,c.raddr):sockets.get((c.pid,c.laddr,c.raddr),tick) for c in live}
-            born=len(current_sockets.keys()-sockets.keys()) if sockets else 0
-            brief=sum(tick-sockets[k]<45 for k in sockets.keys()-current_sockets.keys())
-            owners=Counter(c.pid for c in live if c.pid)
-            top=[]
-            for pid,count in owners.most_common(5):
-                try:
-                    name=psutil.Process(pid).name()[:64]
-                except psutil.Error:
-                    name="Unavailable"
-                top.append(dict(process=name,connections=count))
-            sockets=current_sockets
-            emit("snapshot","host","Windows processes",processes=len(pids),started=len(pids-old),
-                 security_log=security,defender_log=defender)
-            emit("flow","network","Established TCP connections",protocol="TCP",duration=round(tick-previous,2),
-                 new_connections=born,short_lived=brief,owners=len(owners),top_processes=top,
-                 connections=len(peers),destinations=len({r.ip for r in peers}),ports=len({r.port for r in peers}),
-                 sent=max(0,current.bytes_sent-net.bytes_sent),received=max(0,current.bytes_recv-net.bytes_recv))
-            old,net,previous=pids,current,tick
-            store.commit()
-            retry_wait=flush()
-            if retry_wait:
-                time.sleep(max(0.0, retry_wait - 15.0))
-            else:
-                print("Sample queued" if bridge else "Sample delivered",len(peers),"TCP connections",security,defender,flush=True)
-        except (OSError,httpx.HTTPError,sqlite3.Error) as exc:
-            print(type(exc).__name__,flush=True)
-        if bridge:
-            until=time.monotonic()+15
-            while time.monotonic()<until:
-                server.handle_request()
-        else:
-            time.sleep(15)
 
-if __name__=="__main__":
+    bridge_mode = "--bridge" in sys.argv
+    cfg = load_bridge_config()
+    dev_id = _device_id()
+    queue = EventQueue(cfg["db_path"], max_size=cfg["queue_max"])
+    creds = CredentialStore(cfg["cred_path"])
+    state = None
+    server = None
+    client = None
+
+    if bridge_mode:
+        state = BridgeState(queue, creds, dev_id, cfg)
+        server = create_bridge_server(state)
+        print("Sentinel local bridge listening on http://" + cfg["host"] + ":" + str(cfg["port"]), flush=True)
+        print("Device ID:", dev_id, flush=True)
+        print("Local approval code (enter once in Monitoring to pair/reconnect):", state.initial_approval_code, flush=True)
+        state.clear_console_approval_ref()
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+    else:
+        env = dict(
+            line.strip().split("=", 1)
+            for line in (ROOT / ".env").read_text(encoding="utf-8").splitlines()
+            if "=" in line and not line.strip().startswith("#")
+        )
+        client = httpx.Client(
+            base_url=os.getenv("SENTINEL_URL", "http://127.0.0.1:8080").rstrip("/"),
+            headers={"X-Source-Key": env["SOURCE_KEY"]},
+            trust_env=False,
+            timeout=_env_float("AGENT_HTTP_TIMEOUT_SECONDS", 4.0, 1.0, 30.0),
+        )
+
+    guard = open(ROOT / ("agent-bridge.lock" if bridge_mode else "agent.lock"), "a+b")
+    msvcrt.locking(guard.fileno(), msvcrt.LK_NBLCK, 1)
+    old = set(psutil.pids())
+    net = psutil.net_io_counters()
+    previous = time.monotonic()
+    sockets = {}
+    try:
+        while True:
+            try:
+                security = logs(queue, dev_id, "Security", {4625: "login_failed", 4728: "privilege_change", 4732: "privilege_change"})
+                defender = logs(queue, dev_id, "Microsoft-Windows-Windows Defender/Operational", {1116: "defender_alert"})
+                pids = set(psutil.pids())
+                current = psutil.net_io_counters()
+                live = [c for c in psutil.net_connections("tcp") if c.raddr and c.status == "ESTABLISHED"]
+                peers = [c.raddr for c in live]
+                tick = time.monotonic()
+                current_sockets = {(c.pid, c.laddr, c.raddr): sockets.get((c.pid, c.laddr, c.raddr), tick) for c in live}
+                born = len(current_sockets.keys() - sockets.keys()) if sockets else 0
+                brief = sum(tick - sockets[k] < 45 for k in sockets.keys() - current_sockets.keys())
+                owners = Counter(c.pid for c in live if c.pid)
+                top = []
+                for pid, count in owners.most_common(5):
+                    try:
+                        name = psutil.Process(pid).name()[:64]
+                    except psutil.Error:
+                        name = "Unavailable"
+                    top.append(dict(process=name, connections=count))
+                sockets = current_sockets
+                ok1 = emit(queue, dev_id, "snapshot", "host", "Windows processes",
+                           processes=len(pids), started=len(pids - old),
+                           security_log=security, defender_log=defender)
+                ok2 = emit(queue, dev_id, "flow", "network", "Established TCP connections",
+                           protocol="TCP", duration=round(tick - previous, 2),
+                           new_connections=born, short_lived=brief, owners=len(owners), top_processes=top,
+                           connections=len(peers), destinations=len({r.ip for r in peers}), ports=len({r.port for r in peers}),
+                           sent=max(0, current.bytes_sent - net.bytes_sent), received=max(0, current.bytes_recv - net.bytes_recv))
+                old, net, previous = pids, current, tick
+                if state is not None:
+                    with state._lock:
+                        state.security_log = security
+                        state.defender_log = defender
+                        state.last_heartbeat_ts = time.time()
+                if not (ok1 and ok2):
+                    print("Queue capacity reached; overflow count:", queue.stats()["overflow_count"], flush=True)
+                if bridge_mode:
+                    print("Sample queued", len(peers), "TCP connections", security, defender, flush=True)
+                else:
+                    retry_wait = flush_direct(client, queue)
+                    if retry_wait:
+                        time.sleep(max(0.0, retry_wait - 15.0))
+                    else:
+                        print("Sample delivered", len(peers), "TCP connections", security, defender, flush=True)
+            except (OSError, httpx.HTTPError, sqlite3.Error) as exc:
+                print(type(exc).__name__, flush=True)
+            time.sleep(15)
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        if client is not None:
+            client.close()
+        queue.close()
+        guard.close()
+
+
+if __name__ == "__main__":
     main()

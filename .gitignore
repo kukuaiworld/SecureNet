@@ -13,6 +13,7 @@ models/
 agent.lock
 agent-bridge.lock
 agent*.log
+*.dpapi
 local-server*.log
 UNSW_NB15_*-set.csv
 flow.joblib

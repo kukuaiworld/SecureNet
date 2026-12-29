@@ -23,7 +23,8 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from db import (meta, engine, events, jobs, cases, audit, labels, models, users,
-                tokens, rate_limits, rate_events, lock, now, uid, log, active)
+                tokens, rate_limits, rate_events, device_pairings, devices, delivery_receipts,
+                lock, now, uid, log, active)
 from detector import train, load, secret
 from db import heartbeat, hosted
 from fastapi.exceptions import RequestValidationError
@@ -34,12 +35,6 @@ APP_VERSION = "1.0.0"
 WORKER_STALE_SECONDS = 16
 COOKIE_SECURE = hosted or os.getenv("HTTPS") == "1"
 demo = os.getenv("DEMO") == "1"
-CSP_POLICY = (
-    "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-    f"connect-src 'self'{' http://127.0.0.1:18761' if hosted else ''}; "
-    "img-src 'self' data:; font-src 'self'; frame-ancestors 'none'; "
-    "object-src 'none'; base-uri 'none'; form-action 'self'"
-)
 PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
 _ORIGIN_RE = re.compile(r"^https?://[A-Za-z0-9.\-\[\]:]+$")
 
@@ -268,6 +263,43 @@ MAX_DASHBOARD_AUDIT = _env_int("MAX_DASHBOARD_AUDIT", 100, 10, 1000)
 MAX_DASHBOARD_SENSORS = _env_int("MAX_DASHBOARD_SENSORS", 20, 5, 200)
 MAX_SESSION_EVENTS = _env_int("MAX_SESSION_EVENTS", 500, 10, 2000)
 INCIDENT_VIEW_LOG_COOLDOWN = _env_int("INCIDENT_VIEW_LOG_COOLDOWN_SECONDS", 60, 0, 3600)
+BRIDGE_PORT = _env_int("BRIDGE_PORT", 18761, 1024, 65535)
+BRIDGE_PAIRING_TTL = _env_int("BRIDGE_PAIRING_TTL_SECONDS", 300, 60, 900)
+BRIDGE_SESSION_TTL = _env_int("BRIDGE_SESSION_TTL_SECONDS", 3600, 60, 86400)
+RATE_PAIRING_LIMIT = _env_int("RATE_PAIRING_LIMIT", 10, 1, 100)
+RATE_DEVICES_LIMIT = _env_int("RATE_DEVICES_LIMIT", 60, 1, 1000)
+DEVICE_RECEIPT_MASTER_KEY = hmac.new(
+    (os.getenv("DEVICE_RECEIPT_KEY") or source_key).encode(),
+    b"sentinel-device-receipt-v1",
+    hashlib.sha256,
+).digest()
+CSP_POLICY = (
+    "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    f"connect-src 'self' http://127.0.0.1:{BRIDGE_PORT}; "
+    "img-src 'self' data:; font-src 'self'; frame-ancestors 'none'; "
+    "object-src 'none'; base-uri 'none'; form-action 'self'"
+)
+
+def _device_receipt_key(device_id, key_version):
+    return hmac.new(
+        DEVICE_RECEIPT_MASTER_KEY,
+        f"receipt:{device_id}:{key_version}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+def _sign_receipt(device_id, origin, external_ids, ts, key_version):
+    ids = sorted(set(external_ids))
+    canonical = f"{device_id}|{origin}|{','.join(ids)}|{ts}|{key_version}"
+    key = _device_receipt_key(device_id, key_version)
+    sig = hmac.new(key.encode(), canonical.encode(), hashlib.sha256).hexdigest()
+    return {
+        "device_id": device_id,
+        "origin": origin,
+        "external_ids": ids,
+        "ts": ts,
+        "key_version": key_version,
+        "sig": sig,
+    }
 
 _rl_sqlite_lock = threading.RLock()
 _rl_cleanup_lock = threading.Lock()
@@ -816,6 +848,204 @@ def enqueue(c, data, source, enforce_backpressure=False):
 
 WindowsBatch = TypeAdapter(list[Event])
 
+class PairingConfirm(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    pairing_code: str = Field(min_length=16, max_length=128)
+    device_id: str = Field(pattern=r"^[a-f0-9]{12,64}$")
+    label: str = Field(default="Windows PC", min_length=1, max_length=64)
+    bridge_token: str = Field(min_length=32, max_length=128)
+    paired_origin: str = Field(default="", max_length=128)
+
+class DeviceRotate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    bridge_token: str = Field(min_length=32, max_length=128)
+
+class DeviceTelemetry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    pending_count: int = Field(default=0, ge=0, le=1000000)
+    retry_count: int = Field(default=0, ge=0, le=1000000)
+    failed_count: int = Field(default=0, ge=0, le=1000000)
+    queue_capacity: int = Field(default=0, ge=0, le=1000000)
+    security_log: bool = False
+    defender_log: bool = False
+
+class WindowsEnvelope(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    device_id: str = Field(pattern=r"^[a-f0-9]{12,64}$")
+    bridge_token: str = Field(min_length=32, max_length=128)
+    status: DeviceTelemetry = Field(default_factory=DeviceTelemetry)
+    events: list[Event] = Field(default_factory=list)
+
+def _resolve_paired_origin(requested_origin, request: Request):
+    candidate = (requested_origin or request.headers.get("origin") or "").strip()
+    if not candidate:
+        candidate = f"{request.url.scheme}://{request.url.netloc}"
+    if candidate not in TRUSTED_ORIGINS:
+        raise HTTPException(403, "Untrusted origin")
+    return candidate
+
+@app.post("/api/devices/pairing")
+def create_pairing(who=Depends(admin_csrf)):
+    consume_limit("pairing", who, RATE_PAIRING_LIMIT, 300, "/api/devices/pairing", who)
+    stamp = now()
+    code = secrets.token_urlsafe(18)
+    expires = stamp + BRIDGE_PAIRING_TTL
+    pairing_id = uid()
+    with engine.begin() as c:
+        c.execute(delete(device_pairings).where(device_pairings.c.expires_ts <= stamp))
+        c.execute(device_pairings.insert().values(
+            id=pairing_id, code_hash=digest(code), created_by=who,
+            created_ts=stamp, expires_ts=expires, used_ts=None, device_id=None,
+        ))
+        log(c, who, "pairing_created", pairing_id, f"ttl={BRIDGE_PAIRING_TTL}s")
+    return {
+        "pairing_id": pairing_id,
+        "pairing_code": code,
+        "expires_at": expires,
+        "bridge_port": BRIDGE_PORT,
+    }
+
+@app.post("/api/devices/confirm")
+async def confirm_pairing(request: Request, who=Depends(admin_csrf)):
+    consume_limit("pairing", who, RATE_PAIRING_LIMIT, 300, "/api/devices/confirm", who)
+    payload = await read_json_limited(request, MAX_BODY_BYTES_DEFAULT, "/api/devices/confirm", who)
+    try:
+        data = PairingConfirm.model_validate(payload)
+    except ValidationError as exc:
+        raise RequestValidationError(exc.errors())
+    origin = _resolve_paired_origin(data.paired_origin, request)
+    stamp = now()
+    sess_exp = stamp + BRIDGE_SESSION_TTL
+    with engine.begin() as c:
+        consumed = c.execute(
+            update(device_pairings)
+            .where(
+                device_pairings.c.code_hash == digest(data.pairing_code),
+                device_pairings.c.used_ts.is_(None),
+                device_pairings.c.expires_ts > stamp,
+            )
+            .values(used_ts=stamp, device_id=data.device_id)
+        ).rowcount
+        if not consumed:
+            raise HTTPException(409, "Pairing code invalid, expired, or already used")
+        existing = c.execute(select(devices).where(devices.c.id == data.device_id).with_for_update()).first()
+        if existing:
+            kv = int(existing.key_version) + 1
+            c.execute(update(devices).where(devices.c.id == data.device_id).values(
+                label=data.label, status="paired", key_version=kv,
+                paired_by=who, paired_origin=origin, paired_ts=stamp,
+                last_seen_ts=stamp, token_hash=digest(data.bridge_token),
+                session_expires_ts=sess_exp,
+            ))
+        else:
+            kv = 1
+            c.execute(devices.insert().values(
+                id=data.device_id, label=data.label, status="paired", key_version=kv,
+                paired_by=who, paired_origin=origin, paired_ts=stamp,
+                last_seen_ts=stamp, last_sync_ts=None,
+                pending_count=0, retry_count=0, failed_count=0, queue_capacity=0,
+                security_log=0, defender_log=0,
+                token_hash=digest(data.bridge_token), session_expires_ts=sess_exp,
+            ))
+        log(c, who, "device_paired", data.device_id, f"kv={kv}")
+    return {
+        "device_id": data.device_id,
+        "key_version": kv,
+        "receipt_key": _device_receipt_key(data.device_id, kv),
+        "paired_origin": origin,
+        "session_expires_at": sess_exp,
+    }
+
+@app.post("/api/devices/{device_id}/rotate")
+async def rotate_device(device_id: str, request: Request, who=Depends(admin_csrf)):
+    consume_limit("pairing", who, RATE_PAIRING_LIMIT, 300, "/api/devices/{id}/rotate", who)
+    payload = await read_json_limited(request, MAX_BODY_BYTES_DEFAULT, "/api/devices/{id}/rotate", who)
+    try:
+        data = DeviceRotate.model_validate(payload)
+    except ValidationError as exc:
+        raise RequestValidationError(exc.errors())
+    stamp = now()
+    sess_exp = stamp + BRIDGE_SESSION_TTL
+    with engine.begin() as c:
+        row = c.execute(select(devices).where(devices.c.id == device_id).with_for_update()).first()
+        if not row:
+            raise HTTPException(404, "Device not found")
+        if row.status != "paired":
+            raise HTTPException(409, "Device is not paired")
+        kv = int(row.key_version) + 1
+        c.execute(update(devices).where(devices.c.id == device_id).values(
+            key_version=kv, token_hash=digest(data.bridge_token),
+            session_expires_ts=sess_exp, last_seen_ts=stamp,
+        ))
+        log(c, who, "device_rotated", device_id, f"kv={kv}")
+    return {
+        "device_id": device_id,
+        "key_version": kv,
+        "receipt_key": _device_receipt_key(device_id, kv),
+        "paired_origin": row.paired_origin,
+        "session_expires_at": sess_exp,
+    }
+
+@app.post("/api/devices/{device_id}/revoke")
+def revoke_device_session(device_id: str, who=Depends(admin_csrf)):
+    consume_limit("devices", who, RATE_DEVICES_LIMIT, 60, "/api/devices/{id}/revoke", who)
+    with engine.begin() as c:
+        row = c.execute(select(devices).where(devices.c.id == device_id).with_for_update()).first()
+        if not row:
+            raise HTTPException(404, "Device not found")
+        c.execute(update(devices).where(devices.c.id == device_id).values(
+            token_hash=None, session_expires_ts=None,
+        ))
+        log(c, who, "device_session_revoked", device_id)
+    return {"ok": True}
+
+@app.post("/api/devices/{device_id}/unpair")
+def unpair_device(device_id: str, who=Depends(admin_csrf)):
+    consume_limit("devices", who, RATE_DEVICES_LIMIT, 60, "/api/devices/{id}/unpair", who)
+    with engine.begin() as c:
+        row = c.execute(select(devices).where(devices.c.id == device_id).with_for_update()).first()
+        if not row:
+            raise HTTPException(404, "Device not found")
+        kv = int(row.key_version) + 1
+        c.execute(update(devices).where(devices.c.id == device_id).values(
+            status="unpaired", key_version=kv, token_hash=None, session_expires_ts=None,
+        ))
+        log(c, who, "device_unpaired", device_id, f"kv={kv}")
+    return {"ok": True}
+
+@app.get("/api/devices")
+def list_devices(request: Request, who=Depends(user)):
+    ip = client_ip(request)
+    consume_limit("devices", f"{who}:{ip}", RATE_DEVICES_LIMIT, 60, "/api/devices", f"{who}:{ip}")
+    stamp = now()
+    with engine.connect() as c:
+        items = []
+        for r in c.execute(select(devices).order_by(devices.c.paired_ts.desc()).limit(50)).mappings():
+            session_active = bool(r["token_hash"] and r["session_expires_ts"] and r["session_expires_ts"] > stamp)
+            entry = {
+                "id": r["id"],
+                "label": r["label"],
+                "status": r["status"],
+                "session_active": session_active,
+                "last_seen_ts": r["last_seen_ts"],
+                "last_sync_ts": r["last_sync_ts"],
+                "pending_count": r["pending_count"],
+                "retry_count": r["retry_count"],
+                "failed_count": r["failed_count"],
+                "queue_capacity": r["queue_capacity"],
+                "security_log": bool(r["security_log"]),
+                "defender_log": bool(r["defender_log"]),
+                "paired_ts": r["paired_ts"],
+            }
+            if who != "viewer":
+                entry["key_version"] = r["key_version"]
+                entry["paired_by"] = r["paired_by"]
+                entry["paired_origin"] = r["paired_origin"]
+                entry["session_expires_at"] = r["session_expires_ts"]
+            items.append(entry)
+        history = rows(c, select(delivery_receipts).order_by(delivery_receipts.c.ts.desc()).limit(50)) if who != "viewer" else []
+    return {"bridge_port": BRIDGE_PORT, "devices": items, "delivery_history": history}
+
 @app.post("/api/events", status_code=202)
 async def ingest(request: Request, x_source_key: str = Header(""), _=Depends(source_auth)):
     ip = client_ip(request)
@@ -841,12 +1071,82 @@ async def windows(request: Request, who=Depends(admin_csrf)):
     key = f"{who}:{ip}"
     consume_limit("windows", key, RATE_WINDOWS_LIMIT, RATE_WINDOWS_WINDOW, "/api/windows", key)
     payload = await read_json_limited(request, MAX_BODY_BYTES_WINDOWS, "/api/windows", key)
+    layers = {"snapshot":"host","flow":"network","login_failed":"host",
+              "privilege_change":"host","defender_alert":"host"}
+    if isinstance(payload, dict):
+        try:
+            env = WindowsEnvelope.model_validate(payload)
+        except ValidationError as exc:
+            raise RequestValidationError(exc.errors())
+        if len(env.events) > MAX_WINDOWS_BATCH:
+            raise HTTPException(422, "Invalid batch size")
+        stamp = now()
+        receipt_ts = int(stamp)
+        accepted_ids = []
+        duplicate_ids = []
+        rejected = []
+        try:
+            with engine.begin() as c:
+                dev = c.execute(select(devices).where(devices.c.id == env.device_id).with_for_update()).first()
+                if not dev or dev.status != "paired":
+                    raise HTTPException(403, "Device not paired")
+                if not dev.token_hash or not dev.session_expires_ts or dev.session_expires_ts <= stamp:
+                    raise HTTPException(401, "Bridge session expired")
+                if not secrets.compare_digest(digest(env.bridge_token).encode(), dev.token_hash.encode()):
+                    raise HTTPException(403, "Invalid bridge session")
+                for item in env.events:
+                    ctx = item.context
+                    if (ctx.client != "sentinel-windows" or ctx.device != env.device_id
+                            or item.actor != "host." + env.device_id or layers.get(item.kind) != ctx.layer
+                            or ctx.flow_features):
+                        rejected.append({"external": item.external, "status": 422, "detail": "Invalid Windows telemetry"})
+                        continue
+                    try:
+                        with c.begin_nested():
+                            res = enqueue(c, item, "windows", enforce_backpressure=True)
+                    except HTTPException as exc:
+                        if exc.status_code == 503 and exc.detail == "Queue temporarily full":
+                            _log_rejection("/api/windows", "backpressure", key, "queue_full", 10)
+                            raise
+                        rejected.append({"external": item.external, "status": exc.status_code, "detail": str(exc.detail)})
+                        continue
+                    accepted_ids.append(item.external)
+                    if res.get("duplicate"):
+                        duplicate_ids.append(item.external)
+                st = env.status
+                updates = dict(
+                    last_seen_ts=stamp,
+                    pending_count=st.pending_count,
+                    retry_count=st.retry_count,
+                    failed_count=st.failed_count,
+                    queue_capacity=st.queue_capacity,
+                    security_log=int(st.security_log),
+                    defender_log=int(st.defender_log),
+                )
+                if accepted_ids:
+                    updates["last_sync_ts"] = stamp
+                c.execute(update(devices).where(devices.c.id == env.device_id).values(**updates))
+                batch_status = "accepted" if not rejected else ("partial" if accepted_ids else "rejected")
+                if env.events:
+                    c.execute(delivery_receipts.insert().values(
+                        device_id=env.device_id, ts=stamp,
+                        accepted_count=len(accepted_ids), duplicate_count=len(duplicate_ids),
+                        failed_count=len(rejected), status=batch_status,
+                    ))
+                receipt = _sign_receipt(env.device_id, dev.paired_origin, accepted_ids, receipt_ts, int(dev.key_version)) if accepted_ids else None
+        except HTTPException:
+            raise
+        return {
+            "accepted": len(accepted_ids),
+            "accepted_ids": accepted_ids,
+            "duplicate_ids": duplicate_ids,
+            "rejected": rejected,
+            "receipt": receipt,
+        }
     try:
         batch = WindowsBatch.validate_python(payload)
     except ValidationError as exc:
         raise RequestValidationError(exc.errors())
-    layers = {"snapshot":"host","flow":"network","login_failed":"host",
-              "privilege_change":"host","defender_alert":"host"}
     if not 1 <= len(batch) <= MAX_WINDOWS_BATCH:
         raise HTTPException(422,"Invalid batch size")
     try:

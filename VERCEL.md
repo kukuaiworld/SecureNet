@@ -57,10 +57,15 @@ Before any deployment select Settings → Deployment Protection → Vercel
 Authentication → All Deployments. Keep it enabled. Standard Protection
 leaves production domains open. Review exceptions, share links and automation
 bypasses. Test anonymous requests against production and generated URLs.
-The local agent targets localhost. Its source key alone cannot pass Vercel
+The local agent targets localhost (or pairs with an authorized dashboard origin via
+the loopback bridge documented in `docs/WINDOWS_BRIDGE_SECURITY.md`, requiring
+explicit local approval, Chrome/Edge Local Network Access permission, and matching
+`BRIDGE_TRUSTED_ORIGINS` / `TRUSTED_ORIGINS`). Its source key alone cannot pass Vercel
 Authentication. Arrange a trusted HTTPS ingestion gateway or approved sender
 integration that passes both controls. Never distribute a project-wide
-automation bypass to endpoints or put it in URLs or client code. Restrict
+automation bypass to endpoints or put it in URLs or client code. Optionally set
+`DEVICE_RECEIPT_KEY`, `BRIDGE_PORT`, `BRIDGE_PAIRING_TTL_SECONDS`, and
+`BRIDGE_SESSION_TTL_SECONDS` when customizing bridge pairing behavior. Restrict
 the console to trusted operators and ingestion to approved senders. Enforce
 request size and rate limits at the edge, especially on /api/login and
 /api/events (in addition to the application-level DB-backed rate limits, streaming

@@ -122,51 +122,350 @@ function Pulse({data,hours,range,go}){
   <div className="line">{[0,6,12,18,24].map(i=><small key={i}>{at(i)}</small>)}</div></section>
   <section><h2>Incident risk</h2><small>Latest {incidents.length} incidents</small><div className="split"><div className="ring" style={{background:incidents.length?'conic-gradient('+stops.join(',')+')':'#253346'}}><b>{incidents.length}</b></div><div>{groups.map(([k,n])=><button key={k} onClick={()=>go('Incidents',k)}>{k}<b>{n}</b></button>)}</div></div></section></div>
 }
-function WindowsLink({visible}){
-  const [active,start]=useState(false)
-  const [message,status]=useState('')
+function WindowsBridge({role,data,visible}){
+  const admin=role==='admin'
+  const [info,setInfo]=useState({bridge_port:18761,devices:[],delivery_history:[]})
+  const [bridgeStatus,setBridgeStatus]=useState(null)
+  const [bridgeToken,setBridgeToken]=useState('')
+  const [connectedId,setConnectedId]=useState('')
+  const [pairingCode,setPairingCode]=useState('')
+  const [approvalCode,setApprovalCode]=useState('')
+  const [mode,setMode]=useState('idle') // idle | pairing | reconnecting
+  const [connState,setConnState]=useState('Disconnected')
+  const [message,setMessage]=useState('')
+  const [permStatus,setPermStatus]=useState('unknown')
+  const [working,setWorking]=useState(false)
+  const port=info.bridge_port||18761
+  const bridgeUrl='http://127.0.0.1:'+port
+
+  async function refreshDevices(){
+    try{
+      const res=await api('devices')
+      if(res)setInfo(res)
+    }catch{}
+  }
+  useEffect(()=>{if(visible)refreshDevices()},[visible,data?.clock?Math.floor(data.clock/10):0])
   useEffect(()=>{
-    if(!active)return
+    let mounted=true
+    async function checkPerm(){
+      if(!navigator?.permissions?.query){if(mounted)setPermStatus('unsupported');return}
+      for(const name of ['local-network-access','loopback-network']){
+        try{
+          const res=await navigator.permissions.query({name})
+          if(mounted)setPermStatus(res.state)
+          return
+        }catch{}
+      }
+      if(mounted)setPermStatus('prompt')
+    }
+    checkPerm()
+    return()=>{mounted=false}
+  },[])
+
+  async function bridgeFetch(path,options={}){
+    const headers={...(options.headers||{})}
+    if(bridgeToken&&!options.skipAuth)headers['X-Bridge-Token']=bridgeToken
+    try{
+      const response=await fetch(bridgeUrl+path,{
+        ...options,headers,credentials:'omit',redirect:'error',cache:'no-store',
+      })
+      let body={}
+      try{body=await response.json()}catch{}
+      if(!response.ok){
+        const err=Error(typeof body.detail==='string'?body.detail:'Bridge request failed')
+        err.status=response.status
+        throw err
+      }
+      return body
+    }catch(e){
+      if(e instanceof TypeError){
+        const err=Error('Local bridge unreachable on '+bridgeUrl+'. Ensure start-cloud-monitor.cmd is running, allow Local Network Access in Chrome/Edge if prompted, and verify BRIDGE_TRUSTED_ORIGINS includes '+location.origin+'.')
+        err.network=true
+        throw err
+      }
+      throw e
+    }
+  }
+
+  async function refreshBridgeStatus(){
+    await refreshDevices()
+    if(!bridgeToken){setMessage('No active bridge session. Pair or reconnect to query the local bridge.');return}
+    try{
+      const st=await bridgeFetch('/status')
+      setBridgeStatus(st)
+      setMessage('Status refreshed · '+new Date().toLocaleTimeString())
+    }catch(e){
+      if(e.status===401){setBridgeToken('');setConnState('Session expired')}
+      setMessage(e.message)
+    }
+  }
+
+  async function startPairing(){
+    if(working)return
+    setWorking(true);setMessage('')
+    try{
+      const res=await api('devices/pairing',{})
+      if(!res)throw Error('Session expired. Sign in again.')
+      setPairingCode(res.pairing_code||'')
+      setApprovalCode('')
+      setMode('pairing')
+      setMessage('Enter the local approval code shown in the start-cloud-monitor.cmd console window.')
+    }catch(e){setMessage(e.message)}finally{setWorking(false)}
+  }
+
+  async function completePairing(e){
+    e.preventDefault()
+    if(working||!approvalCode.trim()||!pairingCode)return
+    setWorking(true);setMessage('')
+    let issuedToken=''
+    try{
+      const pair=await bridgeFetch('/pair',{
+        method:'POST',skipAuth:true,
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({approval_code:approvalCode.trim()}),
+      })
+      issuedToken=pair.bridge_token
+      const confirmed=await api('devices/confirm',{
+        pairing_code:pairingCode,
+        device_id:pair.device_id,
+        label:pair.device_label||'Windows PC',
+        bridge_token:pair.bridge_token,
+        paired_origin:location.origin,
+      })
+      if(!confirmed)throw Error('Session expired. Sign in again.')
+      await fetch(bridgeUrl+'/pair/complete',{
+        method:'POST',credentials:'omit',redirect:'error',cache:'no-store',
+        headers:{'Content-Type':'application/json','X-Bridge-Token':pair.bridge_token},
+        body:JSON.stringify({
+          device_id:confirmed.device_id,
+          key_version:confirmed.key_version,
+          receipt_key:confirmed.receipt_key,
+          paired_origin:confirmed.paired_origin,
+          session_expires_at:confirmed.session_expires_at,
+        }),
+      }).then(async r=>{if(!r.ok){const d=await r.json().catch(()=>({}));throw Error(d.detail||'Bridge pairing finalization failed')}})
+      setBridgeToken(pair.bridge_token)
+      setConnectedId(confirmed.device_id)
+      setConnState('Connected')
+      setMode('idle')
+      setMessage('Device paired and connected.')
+      issuedToken=''
+      await refreshDevices()
+    }catch(err){
+      if(issuedToken)await fetch(bridgeUrl+'/disconnect',{method:'POST',credentials:'omit',redirect:'error',cache:'no-store',headers:{'X-Bridge-Token':issuedToken}}).catch(()=>{})
+      setMessage(err.message)
+    }finally{
+      setPairingCode('')
+      setApprovalCode('')
+      setWorking(false)
+    }
+  }
+
+  async function completeReconnect(e){
+    e.preventDefault()
+    if(working||!approvalCode.trim())return
+    setWorking(true);setMessage('')
+    let issuedToken=''
+    try{
+      const pair=await bridgeFetch('/pair',{
+        method:'POST',skipAuth:true,
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({approval_code:approvalCode.trim()}),
+      })
+      issuedToken=pair.bridge_token
+      const rotated=await api('devices/'+pair.device_id+'/rotate',{bridge_token:pair.bridge_token})
+      if(!rotated)throw Error('Session expired. Sign in again.')
+      await fetch(bridgeUrl+'/pair/complete',{
+        method:'POST',credentials:'omit',redirect:'error',cache:'no-store',
+        headers:{'Content-Type':'application/json','X-Bridge-Token':pair.bridge_token},
+        body:JSON.stringify({
+          device_id:rotated.device_id,
+          key_version:rotated.key_version,
+          receipt_key:rotated.receipt_key,
+          paired_origin:rotated.paired_origin,
+          session_expires_at:rotated.session_expires_at,
+        }),
+      }).then(async r=>{if(!r.ok){const d=await r.json().catch(()=>({}));throw Error(d.detail||'Bridge rotation failed')}})
+      setBridgeToken(pair.bridge_token)
+      setConnectedId(rotated.device_id)
+      setConnState('Connected')
+      setMode('idle')
+      setMessage('Device reconnected with rotated session credentials.')
+      issuedToken=''
+      await refreshDevices()
+    }catch(err){
+      if(issuedToken)await fetch(bridgeUrl+'/disconnect',{method:'POST',credentials:'omit',redirect:'error',cache:'no-store',headers:{'X-Bridge-Token':issuedToken}}).catch(()=>{})
+      setMessage(err.message)
+    }finally{
+      setApprovalCode('')
+      setWorking(false)
+    }
+  }
+
+  async function disconnect(deviceId){
+    if(working)return
+    setWorking(true);setMessage('')
+    try{
+      if(deviceId)await api('devices/'+deviceId+'/revoke',{})
+      if(bridgeToken)await bridgeFetch('/disconnect',{method:'POST'}).catch(()=>{})
+      setBridgeToken('')
+      setConnState('Disconnected')
+      setBridgeStatus(null)
+      setMessage('Bridge session disconnected. Pairing and queued events remain intact.')
+      await refreshDevices()
+    }catch(e){setMessage(e.message)}finally{setWorking(false)}
+  }
+
+  async function unpair(deviceId){
+    if(working||!deviceId)return
+    setWorking(true);setMessage('')
+    try{
+      await api('devices/'+deviceId+'/unpair',{})
+      if(bridgeToken)await bridgeFetch('/unpair',{method:'POST'}).catch(()=>{})
+      setBridgeToken('')
+      setConnectedId('')
+      setBridgeStatus(null)
+      setConnState('Unpaired')
+      setMessage('Device unpaired and local credentials cleared.')
+      await refreshDevices()
+    }catch(e){setMessage(e.message)}finally{setWorking(false)}
+  }
+
+  useEffect(()=>{
+    if(!bridgeToken||!connectedId)return
     const control=new AbortController()
-    let ack='',timer,backoff=0
+    let timer,backoff=0
     async function poll(){
       let wait=5000
       try{
-        const response=await fetch('http://127.0.0.1:18761/samples',{
-          headers:{'X-Sentinel':'1','X-Ack':ack},signal:control.signal,
-          credentials:'omit',redirect:'error',cache:'no-store'})
-        if(!response.ok)throw Error()
-        const batch=await response.json()
-        ack=''
-        if(batch.length && !control.signal.aborted){
-          const result=await api('windows',batch)
-          if(result?.accepted!==batch.length)throw Error()
-          ack=batch.map(item=>item.external).join(',')
+        const res=await fetch(bridgeUrl+'/samples',{
+          headers:{'X-Bridge-Token':bridgeToken},
+          signal:control.signal,credentials:'omit',redirect:'error',cache:'no-store',
+        })
+        if(res.status===401){setBridgeToken('');setConnState('Session expired');setMessage('Bridge session expired. Click Reconnect.');return}
+        if(!res.ok){const d=await res.json().catch(()=>({}));throw Object.assign(Error(d.detail||'Bridge error'),{status:res.status})}
+        const payload=await res.json()
+        const batch=payload.events||[]
+        const st=payload.status||{}
+        setBridgeStatus(st)
+        const pendingIds=batch.map(item=>item.external)
+        try{
+          const uploaded=await api('windows',{
+            device_id:connectedId,
+            bridge_token:bridgeToken,
+            status:{
+              pending_count:st.pending_count||0,
+              retry_count:st.retry_count||0,
+              failed_count:st.failed_count||0,
+              queue_capacity:st.queue_capacity||0,
+              security_log:Boolean(st.security_log),
+              defender_log:Boolean(st.defender_log),
+            },
+            events:batch,
+          })
+          if(uploaded&&(uploaded.receipt||uploaded.rejected?.length)){
+            const ackRes=await fetch(bridgeUrl+'/ack',{
+              method:'POST',signal:control.signal,credentials:'omit',redirect:'error',cache:'no-store',
+              headers:{'Content-Type':'application/json','X-Bridge-Token':bridgeToken},
+              body:JSON.stringify({receipt:uploaded.receipt||null,rejected:uploaded.rejected||[]}),
+            })
+            if(ackRes.ok){const ackJson=await ackRes.json();setBridgeStatus(prev=>({...prev,...ackJson}))}
+          }
           backoff=0
-          status('Last upload · '+new Date().toLocaleTimeString())
-        }else{
-          backoff=0
+          setConnState('Connected')
+          if(batch.length)setMessage('Last sync · '+new Date().toLocaleTimeString()+' ('+uploaded.accepted+' accepted'+(uploaded.rejected?.length?', '+uploaded.rejected.length+' rejected':'')+')')
+        }catch(apiErr){
+          if(apiErr?.status===401){setBridgeToken('');setConnState('Session expired');setMessage('Bridge session expired. Click Reconnect.');return}
+          if(apiErr?.status===429||apiErr?.status===503){
+            wait=Math.min(60000,Math.max((apiErr.retryAfter||0)*1000,5000*(2**Math.min(backoff,4))))+Math.random()*500
+            backoff=Math.min(backoff+1,5)
+            await fetch(bridgeUrl+'/ack',{
+              method:'POST',signal:control.signal,credentials:'omit',redirect:'error',cache:'no-store',
+              headers:{'Content-Type':'application/json','X-Bridge-Token':bridgeToken},
+              body:JSON.stringify({retry_status:apiErr.status,retry_after:apiErr.retryAfter||0,pending_ids:pendingIds}),
+            }).catch(()=>{})
+            setMessage('Server busy · retrying in '+Math.ceil(wait/1000)+'s')
+          }else{
+            setMessage(apiErr.message||'Upload interrupted')
+          }
         }
       }catch(e){
         if(!control.signal.aborted){
-          if(e?.status===429||e?.status===503){
-            wait=Math.min(60000,Math.max((e.retryAfter||0)*1000,5000*(2**Math.min(backoff,4))))+Math.random()*500
-            backoff=Math.min(backoff+1,5)
-            status('Server busy · retrying in '+Math.ceil(wait/1000)+'s')
+          if(e instanceof TypeError){
+            setConnState('Unreachable')
+            setMessage('Local bridge unreachable on '+bridgeUrl+'. Check start-cloud-monitor.cmd and Chrome/Edge Local Network Access permissions.')
           }else{
-            status('Upload interrupted. Check collector, browser permission and admin session.')
+            setMessage(e.message||'Bridge polling interrupted')
           }
         }
       }
       if(!control.signal.aborted)timer=setTimeout(poll,wait)
     }
     poll()
-    return ()=>{control.abort();clearTimeout(timer)}
-  },[active])
-  if(!visible && !active)return null
-  return <section className="line"><div><b>Windows monitoring</b>
-    <p>{active?message:'Run start-cloud-monitor.cmd on this PC. Share Windows event types, process names and network counts while this tab stays open.'}</p></div>
-    <button onClick={()=>{status('Connecting…');start(!active)}}>{active?'Stop sharing':'Connect this PC'}</button></section>
+    return()=>{control.abort();clearTimeout(timer)}
+  },[bridgeToken,connectedId,bridgeUrl])
+
+  if(!visible)return null
+
+  const primary=info.devices.find(d=>d.id===connectedId)||info.devices[0]||null
+  const pending=bridgeStatus?.pending_count??primary?.pending_count??0
+  const capacity=bridgeStatus?.queue_capacity??primary?.queue_capacity??0
+  const util=capacity>0?Math.round((pending/capacity)*100)+'%':'—'
+  const secLog=bridgeStatus?.security_log??primary?.security_log
+  const dfdLog=bridgeStatus?.defender_log??primary?.defender_log
+  const hb=bridgeStatus?.last_heartbeat_ts??primary?.last_seen_ts
+  const syncTs=bridgeStatus?.last_sync_ts??primary?.last_sync_ts
+  const paired=bridgeStatus?.paired??(primary?.status==='paired')
+
+  return <section>
+    <div className="line"><h2>Windows device bridge</h2>
+      <div className="health">
+        <small className={connState==='Connected'?'live':'down'}>{bridgeToken?connState:(primary?.session_active?'Session active (other tab)':'Disconnected')}</small>
+        <small>{paired?'Paired':'Not paired'}</small>
+      </div>
+    </div>
+    <div className="metrics">
+      <div><small>Authorized device</small><strong>{primary?primary.id:'None'}</strong></div>
+      <div><small>Bridge availability</small><strong>{bridgeToken?'Reachable':'Not connected'}</strong></div>
+      <div><small>Last heartbeat</small><strong>{hb?time(hb):'—'}</strong></div>
+      <div><small>Last sync</small><strong>{syncTs?time(syncTs):'—'}</strong></div>
+      <div><small>Pending events</small><strong>{pending}</strong></div>
+      <div><small>Retry count</small><strong>{bridgeStatus?.retry_count??primary?.retry_count??0}</strong></div>
+      <div><small>Failed deliveries</small><strong>{bridgeStatus?.failed_count??primary?.failed_count??0}</strong></div>
+      <div><small>Queue utilization</small><strong>{capacity?pending+' / '+capacity+' ('+util+')':'—'}</strong></div>
+      <div><small>Security log</small><strong>{secLog?'Available':'Unavailable'}</strong></div>
+      <div><small>Defender log</small><strong>{dfdLog?'Available':'Unavailable'}</strong></div>
+      <div><small>Browser permission</small><strong>{permStatus}</strong></div>
+    </div>
+    {permStatus==='denied'&&<p className="down">Browser Local Network Access is denied. Open site settings in Chrome or Edge, allow Local Network Access for {location.origin}, and reload this page.</p>}
+    {message&&<p>{message}</p>}
+    {admin&&<div className="line" style={{flexWrap:'wrap',justifyContent:'flex-start',marginTop:12}}>
+      <button type="button" disabled={working} onClick={startPairing}>Pair Device</button>
+      <button type="button" disabled={working} onClick={()=>{setMode('reconnecting');setApprovalCode('');setPairingCode('');setMessage('Enter the local approval code shown in start-cloud-monitor.cmd to reconnect.')}}>Reconnect</button>
+      <button type="button" disabled={working||(!bridgeToken&&!primary?.session_active)} onClick={()=>disconnect(primary?.id)}>Disconnect Device</button>
+      <button type="button" disabled={working||!primary||primary.status!=='paired'} onClick={()=>unpair(primary?.id)}>Unpair Device</button>
+      <button type="button" className="quiet" disabled={working} onClick={refreshBridgeStatus}><RefreshCw/>Refresh Status</button>
+    </div>}
+    {admin&&mode==='pairing'&&<form onSubmit={completePairing} style={{marginTop:14}}>
+      <p>Run <code>start-cloud-monitor.cmd</code> on this PC and copy the local approval code printed in that console window. Secrets are cleared from memory immediately after pairing.</p>
+      <div className="line" style={{justifyContent:'flex-start',flexWrap:'wrap',marginTop:8}}>
+        <input type="password" autoComplete="off" placeholder="Local approval code" value={approvalCode} onChange={e=>setApprovalCode(e.target.value)} required/>
+        <button type="submit" disabled={working}>Confirm Pairing</button>
+        <button type="button" className="quiet" onClick={()=>{setMode('idle');setPairingCode('');setApprovalCode('')}}>Cancel</button>
+      </div>
+    </form>}
+    {admin&&mode==='reconnecting'&&<form onSubmit={completeReconnect} style={{marginTop:14}}>
+      <div className="line" style={{justifyContent:'flex-start',flexWrap:'wrap',marginTop:8}}>
+        <input type="password" autoComplete="off" placeholder="Local approval code" value={approvalCode} onChange={e=>setApprovalCode(e.target.value)} required/>
+        <button type="submit" disabled={working}>Authorize Reconnect</button>
+        <button type="button" className="quiet" onClick={()=>{setMode('idle');setApprovalCode('')}}>Cancel</button>
+      </div>
+    </form>}
+    {role!=='viewer'&&<details style={{marginTop:14}}><summary>View Delivery History ({info.delivery_history.length})</summary>
+      {info.delivery_history.length?<div className="scroll"><table><thead><tr>{['Time','Device','Accepted','Duplicates','Failed','Status'].map(k=><th key={k}>{k}</th>)}</tr></thead>
+      <tbody>{info.delivery_history.map(h=><tr key={h.id}><td>{time(h.ts)}</td><td>{h.device_id}</td><td>{h.accepted_count}</td><td>{h.duplicate_count}</td><td>{h.failed_count}</td><td><span className={h.status==='accepted'?'benign':h.status==='partial'?'flagged':'malicious'}>{h.status}</span></td></tr>)}</tbody></table></div>:<p>No delivery receipts recorded yet.</p>}
+    </details>}
+  </section>
 }
 function Monitoring({data}){
   const host=data.sensors.find(e=>e.kind==='snapshot')
@@ -302,7 +601,7 @@ function App(){
     <main aria-busy={busy}><div className="line"><div><h1>{page==='Incidents'?'Security overview':page}</h1><div className="health"><small className={online?"live":"down"}>{offline?"Disconnected":online?"Worker online":"No heartbeat"}</small><small>{data.database?(data.database==='postgresql'?'PostgreSQL':'SQLite'):'Protected DB'}</small><small>{data.pending} pending · {data.failed} failed</small></div></div>
     <Alerts data={data}/>{admin&&data.demo&&page==='Incidents'&&<button onClick={()=>run('replay')}><RefreshCw/>Replay demo</button>}
     {admin&&page==='Models'&&<button onClick={()=>run('train')}>Train candidate</button>}</div>
-    {admin&&location.origin==='https://secure-net-blond.vercel.app'&&<WindowsLink visible={page==='Monitoring'}/>}
+    <WindowsBridge role={role} data={data} visible={page==='Monitoring'}/>
     {page==='Monitoring'?<Monitoring data={data}/>:page==='Sessions'?<Sessions data={data}/>:page==='Events'?<section><div className="line"><h2>Recent events</h2><input placeholder="Filter events" value={query} onChange={e=>search(e.target.value)}/></div>{period&&<button onClick={()=>limit(null)}>{time(period[0])} – {time(period[1])} <X/></button>}<p>Showing matches from the latest 100 events</p>{data.stream.filter(e=>(!period||e.ts>=period[0]&&e.ts<=period[1])&&Object.values(e).join(' ').toLowerCase().includes(query.toLowerCase())).map(e=><article key={e.id}><div className="line"><b>{e.actor} · {e.kind.replaceAll('_',' ')}</b><small>{time(e.ts)}</small></div>{e.source} · {e.context?.layer} · {e.ip} · {e.target} · Risk {e.score??'pending'}</article>)}</section>:page==='Audit'?<section><History list={data.audit}/></section>:page==='Models'?<>
       <Benchmark/><p>{data.labels} confirmed labels · The newest 25% are held out for anomaly evaluation. Review false positives and misses before approval.</p>
       {models.map(m=><section key={m.id}><div className="line"><h2>{m.id.slice(0,8)} · {m.state}</h2>{admin&&m.state!=='active'&&<button onClick={()=>run('models/'+m.id+'/'+(m.state==='candidate'?'approve':'rollback'))}>{m.state==='candidate'?'Approve & activate':'Roll back'}</button>}</div>

@@ -334,36 +334,40 @@ def test_collector_backoff_recovery_and_hosted_compatibility():
                 "RATE_EVENTS_LIMIT": "3",
             },
         )
-        # Verify agent.py retains event IDs on 429 and recovers cleanly on subsequent 202
+        # Verify agent.py retains event IDs on 429, honors Retry-After, and recovers cleanly on subsequent 202
         _run_isolated(
             """
-            import json, os, sqlite3
+            import tempfile, time
             from pathlib import Path
-            from unittest.mock import patch
             import httpx
+            import agent
 
-            with patch.dict(os.environ, {"COMPUTERNAME": "TESTPC", "SENTINEL_URL": "http://127.0.0.1:8000"}):
-                with patch.object(Path, "read_text", return_value="SOURCE_KEY=" + "x" * 32 + "\\n"):
-                    with patch.object(sqlite3, "connect", return_value=sqlite3.connect(":memory:")):
-                        import agent
-            agent.emit("snapshot", "host", "Windows processes", external="keep-ext-1", processes=10, started=1)
-            agent.store.commit()
-            sent = []
-            req = httpx.Request("POST", "http://127.0.0.1:8000/api/events")
-            responses = [
-                httpx.Response(429, headers={"Retry-After": "2"}, request=req),
-                httpx.Response(202, json={"id": "ok", "duplicate": False}, request=req),
-            ]
-            def fake_post(path, json):
-                sent.append(json["external"])
-                return responses.pop(0)
-            with patch.object(agent.client, "post", side_effect=fake_post):
-                delay = agent.flush()
-                assert delay >= 2.0
-                assert agent.store.execute("select count(*) from queue").fetchone()[0] == 1
-                delay2 = agent.flush()
-                assert delay2 == 0.0
-                assert agent.store.execute("select count(*) from queue").fetchone()[0] == 0
-            assert sent == ["keep-ext-1", "keep-ext-1"]
+            with tempfile.TemporaryDirectory() as tmp:
+                q = agent.EventQueue(Path(tmp) / "agent.db", max_size=50)
+                try:
+                    t0 = time.time()
+                    agent.emit(q, "a" * 12, "snapshot", "host", "Windows processes",
+                               external="keep-ext-1", stamp=t0, processes=10, started=1)
+                    sent = []
+                    req = httpx.Request("POST", "http://127.0.0.1:8000/api/events")
+                    responses = [
+                        httpx.Response(429, headers={"Retry-After": "2"}, request=req),
+                        httpx.Response(202, json={"id": "ok", "duplicate": False}, request=req),
+                    ]
+                    class FakeClient:
+                        def post(self, path, json):
+                            sent.append(json["external"])
+                            return responses.pop(0)
+                    delay = agent.flush_direct(FakeClient(), q, now_ts=t0)
+                    assert delay >= 2.0
+                    assert q.stats()["pending_count"] == 1
+                    assert q.due_batch(limit=10, now_ts=t0 + 0.5) == []
+                    delay2 = agent.flush_direct(FakeClient(), q, now_ts=t0 + delay + 0.1)
+                    assert delay2 == 0.0
+                    assert q.stats()["pending_count"] == 0
+                    assert q.stats()["acked_count"] == 1
+                    assert sent == ["keep-ext-1", "keep-ext-1"]
+                finally:
+                    q.close()
             """
         )

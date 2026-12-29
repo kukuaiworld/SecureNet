@@ -1,6 +1,9 @@
 @echo off
 cd /d "%~dp0"
-echo Open SecureNet Monitoring and click Connect this PC. Press Ctrl+C here to quit.
+echo Open SecureNet Monitoring as Administrator and click Pair Device.
+echo Copy the one-time local approval code printed below when prompted.
+echo Optional env vars: BRIDGE_PORT (default 18761), BRIDGE_TRUSTED_ORIGINS.
+echo Press Ctrl+C here to quit.
 if exist ".venv\Scripts\python.exe" (
   ".venv\Scripts\python.exe" agent.py --bridge
 ) else if exist ".python\python.exe" (
