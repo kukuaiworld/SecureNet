@@ -29,9 +29,23 @@ def database_url(raw):
 if hosted and os.getenv("DEMO", "0") != "0":
     raise RuntimeError("Demo disabled on hosted deployments")
 
-engine = create_engine(database_url(os.environ["DATABASE_URL"]), pool_pre_ping=True,
-                       hide_parameters=True, **(dict(pool_size=2, max_overflow=2, pool_recycle=300, connect_args={
-                           "prepare_threshold": None, "connect_timeout": 10}) if hosted else {}))
+_db_url = database_url(os.environ["DATABASE_URL"])
+_engine_opts = {"pool_pre_ping": True, "hide_parameters": True}
+if hosted:
+    _engine_opts.update(
+        pool_size=2,
+        max_overflow=2,
+        pool_recycle=300,
+        connect_args={"prepare_threshold": None, "connect_timeout": 10},
+    )
+elif _db_url.drivername.startswith("postgresql"):
+    _engine_opts.update(
+        pool_size=max(1, int(os.getenv("DB_POOL_SIZE", "5"))),
+        max_overflow=max(0, int(os.getenv("DB_MAX_OVERFLOW", "10"))),
+        pool_recycle=max(30, int(os.getenv("DB_POOL_RECYCLE", "300"))),
+        connect_args={"connect_timeout": max(1, int(os.getenv("DB_CONNECT_TIMEOUT", "10")))},
+    )
+engine = create_engine(_db_url, **_engine_opts)
 meta = MetaData()
 now = time.time
 

@@ -1,31 +1,45 @@
 x-service: &service
   build: .
   restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
   volumes:
     - artifacts:/app/models
   environment: &database
-    DATABASE_URL: postgresql+psycopg://ids:${DB_PASSWORD:?run node setup.mjs}@db/ids
+    DATABASE_URL: postgresql+psycopg://${APP_DB_USER:-ids}:${APP_DB_PASSWORD:-${DB_PASSWORD:?run node setup.mjs}}@db/ids
+    DB_CONNECT_TIMEOUT: ${DB_CONNECT_TIMEOUT:-10}
+    DB_POOL_SIZE: ${DB_POOL_SIZE:-5}
+    DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
+    DB_POOL_RECYCLE: ${DB_POOL_RECYCLE:-300}
 services:
   frontend:
     build:
       context: .
       target: frontend
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
     environment:
       BRIDGE_PORT: ${BRIDGE_PORT:-18761}
     ports: ["127.0.0.1:${FRONTEND_PORT:-8080}:80"]
+    networks: [frontend]
     depends_on:
       api:
         condition: service_healthy
   db:
     image: postgres:17-alpine
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
     environment:
       POSTGRES_DB: ids
       POSTGRES_USER: ids
       POSTGRES_PASSWORD: ${DB_PASSWORD}
+      APP_DB_USER: ${APP_DB_USER:-}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:-}
     volumes:
       - data:/var/lib/postgresql/data
+      - ./db-init/01-least-privilege.sh:/docker-entrypoint-initdb.d/01-least-privilege.sh:ro
+    networks: [internal]
     healthcheck:
-      test: ["CMD", "pg_isready", "-U", "ids"]
+      test: ["CMD", "pg_isready", "-U", "ids", "-d", "ids"]
       interval: 3s
       retries: 30
   api:
@@ -43,6 +57,7 @@ services:
       FRONTEND_PORT: ${FRONTEND_PORT:-8080}
       TRUSTED_ORIGINS: ${TRUSTED_ORIGINS:-}
     ports: ["127.0.0.1:${API_PORT:-8000}:8000"]
+    networks: [frontend, internal]
     depends_on:
       db:
         condition: service_healthy
@@ -53,10 +68,14 @@ services:
   worker:
     <<: *service
     command: python worker.py
+    networks: [internal]
     depends_on:
       api:
         condition: service_healthy
+networks:
+  frontend:
+  internal:
+    internal: true
 volumes:
   artifacts:
   data:
-

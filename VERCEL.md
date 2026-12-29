@@ -93,4 +93,6 @@ environment, from the project root.
     python -B check_hosted.py
 
 The second command substitutes in-memory SQLite for the network connection.
-Neither test validates PostgreSQL concurrency, TLS or Vercel routing.
+Local Docker Compose PostgreSQL `17.12` concurrency, least-privilege roles,
+and container restart recovery are verified in `docs/POSTGRESQL_VERIFICATION.md`;
+neither local check validates managed cloud PostgreSQL TLS or Vercel routing.

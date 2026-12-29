@@ -41,7 +41,7 @@ def verify(base_url, wait_seconds=0, skip_auth=False, check_disk=True):
     base_url = base_url.rstrip("/")
     pkg_version = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"]
     expected_source = source_digest(ROOT) if check_disk else None
-    env = read_env(ROOT / ".env")
+    env = read_env(Path(os.getenv("SENTINEL_ENV_FILE", str(ROOT / ".env"))))
 
     with httpx.Client(base_url=base_url, trust_env=False, timeout=5) as client:
         deadline = time.monotonic() + wait_seconds
@@ -111,7 +111,7 @@ def verify(base_url, wait_seconds=0, skip_auth=False, check_disk=True):
         print("PASS: served UI assets match /version.json and dist/")
 
         oa_resp = client.get("/openapi.json")
-        if oa_resp.status_code == 200:
+        if oa_resp.status_code == 200 and "application/json" in oa_resp.headers.get("content-type", ""):
             paths = oa_resp.json().get("paths", {})
             assert "/api/windows" in paths and "post" in paths["/api/windows"], (
                 "POST /api/windows not registered in /openapi.json"

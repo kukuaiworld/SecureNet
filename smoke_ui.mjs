@@ -63,7 +63,8 @@ w.fetch=async(path,options={})=>{
 try{
   w.eval(readFileSync('dist/app.js','utf8'))
   await until(()=>get('input[type=password]'))
-  get('input[type=password]').value=readFileSync('.env','utf8').match(/^VIEWER_PASSWORD=(.+)$/m)[1].trim()
+  const envFile = process.env.SENTINEL_ENV_FILE || '.env'
+  get('input[type=password]').value=readFileSync(envFile,'utf8').match(/^VIEWER_PASSWORD=(.+)$/m)[1].trim()
   get('.password button').click()
   await until(()=>get('#password').type==='text')
   get('.password button').click()

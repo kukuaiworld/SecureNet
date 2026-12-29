@@ -41,7 +41,7 @@ def process(c, event_id):
                 value=identity(row)
             tag=hashlib.sha256(value.encode()).hexdigest()[:16]
             session=f"{row.source}:{row.actor}:{tag}"
-            if not (row.context.get("session_id") or row.context.get("token_fingerprint")):
+            if not ((row.context or {}).get("session_id") or (row.context or {}).get("token_fingerprint")):
                 session+=f":{int(row.ts//900)}"
         if boundary:
             session+=":"+boundary.id

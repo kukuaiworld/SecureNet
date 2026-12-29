@@ -6,7 +6,8 @@ from pathlib import Path
 import httpx
 
 def verify():
-    env=dict(line.strip().split("=",1) for line in Path(".env").read_text(encoding="utf-8").splitlines()
+    env_path = Path(os.getenv("SENTINEL_ENV_FILE", ".env"))
+    env=dict(line.strip().split("=",1) for line in env_path.read_text(encoding="utf-8").splitlines()
              if "=" in line and not line.strip().startswith("#"))
     base_url=os.getenv("SENTINEL_URL","http://127.0.0.1:8080").rstrip("/")+"/api/"
     with httpx.Client(base_url=base_url,trust_env=False) as c:

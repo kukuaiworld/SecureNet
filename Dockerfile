@@ -17,7 +17,7 @@ ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 USER sentinel
 COPY requirements.txt .
 RUN python -m venv "$VIRTUAL_ENV" && python -m pip install --no-cache-dir -r requirements.txt
-COPY *.py .
-COPY benchmark.json flow.jobli[b] ./
-COPY --from=ui /ui/dist dist
-CMD ["uvicorn","api:app","--host","0.0.0.0","--port","8000"]
+COPY --chown=sentinel:sentinel api.py db.py detector.py worker.py benchmark.py ./
+COPY --chown=sentinel:sentinel benchmark.json flow.jobli[b] ./
+COPY --chown=sentinel:sentinel --from=ui /ui/dist dist
+CMD ["uvicorn","api:app","--host","0.0.0.0","--port","8000","--no-server-header"]
