@@ -10,3 +10,13 @@
 !web/**
 !flow.joblib
 !benchmark.json
+backups/
+*.senc
+*.dump
+*.sqlite
+*.sqlite.gz
+*.key
+pgpass
+.env
+.backup-status.json
+.tmp-*

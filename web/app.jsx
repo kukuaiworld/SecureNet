@@ -1,6 +1,6 @@
 import React,{useState,useEffect} from 'react'
 import {createRoot} from 'react-dom/client'
-import {ShieldCheck,Eye,EyeOff,ArrowRight,LockKeyhole,Radio,Inbox,Boxes,ScrollText,LogOut,ChevronRight,Search,X,RefreshCw,Flag,Activity,Layers,TriangleAlert} from 'lucide-react'
+import {ShieldCheck,Eye,EyeOff,ArrowRight,LockKeyhole,Radio,Inbox,Boxes,ScrollText,LogOut,ChevronRight,Search,X,RefreshCw,Flag,Activity,Layers,TriangleAlert,HardDrive} from 'lucide-react'
 import './style.css'
 
 const time=t=>new Date(t*1000).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit'})
@@ -470,6 +470,89 @@ function WindowsBridge({role,data,visible}){
     </details>}
   </section>
 }
+function formatBytes(n){
+  if(n==null||!Number.isFinite(n))return '—'
+  if(n<1024)return Math.round(n)+' B'
+  const u=['KB','MB','GB','TB']
+  let v=n/1024,i=0
+  while(v>=1024&&i<u.length-1){v/=1024;i++}
+  return v.toFixed(1)+' '+u[i]
+}
+function StoragePanel({visible}){
+  const [info,setInfo]=useState(null)
+  const [loading,setLoading]=useState(false)
+  const [err,setErr]=useState('')
+  async function load(){
+    setLoading(true);setErr('')
+    try{
+      const res=await api('admin/storage')
+      if(res===null){setErr('Session expired. Sign in again.');return}
+      setInfo(res)
+    }catch(e){setErr(e.message||'Unable to load storage diagnostics')}finally{setLoading(false)}
+  }
+  useEffect(()=>{
+    if(!visible)return
+    load()
+    const timer=setInterval(load,30000)
+    return()=>clearInterval(timer)
+  },[visible])
+  if(!visible)return null
+  if(loading&&!info)return <section><h2>Storage &amp; Backups</h2><p>Loading storage diagnostics…</p></section>
+  if(err&&!info)return <section><div className="line"><h2>Storage &amp; Backups</h2><button type="button" className="quiet" onClick={load}><RefreshCw/>Retry</button></div><p className="down">{err}</p></section>
+  if(!info)return <section><h2>Storage &amp; Backups</h2><p>Storage diagnostics are currently unavailable.</p></section>
+  const db=info.database||{}
+  const bk=info.backup||{}
+  const rt=info.retention||{}
+  const pol=rt.policy||{}
+  const elig=rt.eligible_counts||{}
+  const prot=rt.protected_counts||{}
+  const warns=info.warnings||[]
+  const statusMap={healthy:'Healthy',degraded:'Degraded',no_backups:'No backups',unverified:'Unverified',unconfigured:'Not configured',disabled:'Disabled',unavailable:'Unavailable',misconfigured:'Misconfigured',external_managed:'External / Managed'}
+  return <>
+    <section>
+      <div className="line"><h2>Database &amp; backup status</h2><button type="button" className="quiet" disabled={loading} onClick={load}><RefreshCw/>{loading?'Refreshing…':'Refresh'}</button></div>
+      <div className="health">
+        <small className={db.health_ok?'live':'down'}>{db.health_ok?'Database healthy':'Schema attention needed'}</small>
+        <small>{db.dialect==='postgresql'?'PostgreSQL':db.dialect==='sqlite'?'SQLite':'Database'}</small>
+        <small>{statusMap[bk.status]||bk.status||'Unavailable'}</small>
+      </div>
+      <div className="metrics">
+        <div><small>Database size</small><strong>{db.size_display||formatBytes(db.size_bytes)}</strong></div>
+        <div><small>Schema revision</small><strong>{db.revision||'—'}</strong></div>
+        <div><small>Verified backups</small><strong>{bk.verified_count??0} / {bk.total_count??0}</strong></div>
+        <div><small>Backup storage used</small><strong>{formatBytes(bk.total_size_bytes)}</strong></div>
+        <div><small>Available storage</small><strong>{bk.free_space_mb!=null?Math.round(bk.free_space_mb)+' MiB':'—'}</strong></div>
+        <div><small>Encryption</small><strong>{bk.encryption_configured?'Configured':bk.last_success_encrypted?'Active (executor)':bk.encryption_required?'Missing (required)':'Optional / Off'}</strong></div>
+        <div><small>Automated schedule</small><strong>{bk.enabled?(bk.scheduler_active?'Active':'Enabled (idle)'):'Disabled'}</strong></div>
+        <div><small>Verification status</small><strong>{bk.last_success_verified?'Verified':bk.total_count?'Pending':'No backup'}</strong></div>
+      </div>
+      <div className="line" style={{flexWrap:'wrap',justifyContent:'flex-start',gap:'18px'}}>
+        <small>Last successful backup: {bk.last_success_ts?time(bk.last_success_ts)+(bk.last_success_id?' · '+bk.last_success_id:''):'None recorded'}</small>
+        <small>Last failed backup: {bk.last_failure_ts?time(bk.last_failure_ts)+(bk.last_failure_code?' · '+bk.last_failure_code:''):'None'}</small>
+        <small>Next scheduled backup: {bk.next_scheduled_ts?time(bk.next_scheduled_ts):'Not scheduled'}</small>
+      </div>
+      {err&&<p className="down">{err}</p>}
+      {warns.length>0&&<div style={{marginTop:14}}><h3>Maintenance warnings</h3>{warns.map((w,i)=><p key={i} className="down">{w}</p>)}</div>}
+    </section>
+    <section>
+      <div className="line"><h2>Data retention policy</h2><small>{rt.dry_run_only?'Dry-run preview only':'Apply mode enabled'}</small></div>
+      {rt.unavailable?<p>Retention dry-run preview is currently unavailable.</p>:<>
+        <p>{(rt.total_eligible??0).toLocaleString()} record(s) eligible for cleanup under current policy · {(prot.preserved_incidents??0).toLocaleString()} incident(s) preserved · {(prot.training_labels??0).toLocaleString()} training label(s) protected · {(prot.pending_jobs??0)} pending / {(prot.failed_jobs??0)} failed job(s) preserved</p>
+        <div className="scroll"><table><thead><tr>{['Category','Policy','Eligible (dry-run)','Preservation rule'].map(k=><th key={k}>{k}</th>)}</tr></thead><tbody>
+          <tr><td>Raw / processed events</td><td>{pol.raw_events_days??'—'} days</td><td>{elig.events??0}</td><td>Keeps open/flagged/inconclusive/labeled evidence &amp; job refs</td></tr>
+          <tr><td>Closed incidents</td><td>{pol.closed_incidents_days??'—'} days</td><td>{elig.incidents??0}</td><td>Keeps open, flagged, inconclusive, labeled &amp; held cases</td></tr>
+          <tr><td>Audit logs</td><td>{pol.audit_days??'—'} days</td><td>{elig.audit??0}</td><td>Keeps audit entries linked to preserved cases</td></tr>
+          <tr><td>Delivery receipts</td><td>{pol.delivery_receipts_days??'—'} days</td><td>{elig.delivery_receipts??0}</td><td>Preserves device relationships</td></tr>
+          <tr><td>Expired sessions</td><td>{pol.cleanup_expired_tokens?'Enabled':'Disabled'}</td><td>{elig.tokens??0}</td><td>Active sessions preserved</td></tr>
+          <tr><td>Expired pairings</td><td>{pol.expired_pairing_days??'—'} days</td><td>{elig.device_pairings??0}</td><td>Used/active pairings preserved</td></tr>
+          <tr><td>Stale heartbeats</td><td>{pol.stale_heartbeat_hours??'—'} h</td><td>{elig.worker_health??0}</td><td>Online worker rows preserved</td></tr>
+          <tr><td>Backup history</td><td>{bk.retention_days??'—'} days / max {bk.max_count??'—'}</td><td>CLI only</td><td>Last known good verified backup never deleted</td></tr>
+        </tbody></table></div>
+        <small style={{marginTop:10}}>Defaults are demonstration policies, not legal compliance guarantees. Destructive cleanup and restoration run exclusively via the CLI with a verified recent backup.</small>
+      </>}
+    </section>
+  </>
+}
 function Monitoring({data}){
   const host=data.sensors.find(e=>e.kind==='snapshot')
   const flow=data.sensors.find(e=>e.kind==='flow')
@@ -598,14 +681,15 @@ function App(){
   const visible=(page==='Review queue'?flagged:incidents).filter(i=>(status==='all'||i.status===status||({High:i.score>=90,Elevated:i.score>=75&&i.score<90,Moderate:i.score<75})[status])&&[i.title,i.actor,i.source,i.id,...Object.keys(i.evidence.signals)].join(' ').toLowerCase().includes(query.toLowerCase()))
   if(sort)visible.sort((a,b)=>b.score-a.score)
   const online=!offline&&data.worker&&data.clock-data.worker<16
-  const menu=[['Incidents',Radio],['Events',Activity],['Monitoring',Layers],['Sessions',ShieldCheck],['Review queue',Inbox],['Models',Boxes],...(role==='viewer'?[]:[['Audit',ScrollText]])]
+  const menu=[['Incidents',Radio],['Events',Activity],['Monitoring',Layers],['Sessions',ShieldCheck],['Review queue',Inbox],['Models',Boxes],...(role==='viewer'?[]:[['Audit',ScrollText]]),...(admin?[['Storage',HardDrive]]:[])]
   return <>{alert}<header><Brand/><nav>{menu.map(([name,Icon])=><button key={name} className={page===name?'selected':''} onClick={()=>{go(name)}}><Icon/>{name}</button>)}</nav>
     <button className="quiet" title="Sign out" onClick={()=>run('logout',{},()=>{tab('Incidents');open(null)})}>{role}<LogOut/></button></header>
     <main aria-busy={busy}><div className="line"><div><h1>{page==='Incidents'?'Security overview':page}</h1><div className="health"><small className={online?"live":"down"}>{offline?"Disconnected":online?"Worker online":"No heartbeat"}</small><small>{data.database?(data.database==='postgresql'?'PostgreSQL':'SQLite'):'Protected DB'}</small><small>{data.pending} pending · {data.failed} failed</small></div></div>
     <Alerts data={data}/>{admin&&data.demo&&page==='Incidents'&&<button onClick={()=>run('replay')}><RefreshCw/>Replay demo</button>}
     {admin&&page==='Models'&&<button onClick={()=>run('train')}>Train candidate</button>}</div>
     <WindowsBridge role={role} data={data} visible={page==='Monitoring'}/>
-    {page==='Monitoring'?<Monitoring data={data}/>:page==='Sessions'?<Sessions data={data}/>:page==='Events'?<section><div className="line"><h2>Recent events</h2><input placeholder="Filter events" value={query} onChange={e=>search(e.target.value)}/></div>{period&&<button onClick={()=>limit(null)}>{time(period[0])} – {time(period[1])} <X/></button>}<p>Showing matches from the latest 100 events</p>{data.stream.filter(e=>(!period||e.ts>=period[0]&&e.ts<=period[1])&&Object.values(e).join(' ').toLowerCase().includes(query.toLowerCase())).map(e=><article key={e.id}><div className="line"><b>{e.actor} · {e.kind.replaceAll('_',' ')}</b><small>{time(e.ts)}</small></div>{e.source} · {e.context?.layer} · {e.ip} · {e.target} · Risk {e.score??'pending'}</article>)}</section>:page==='Audit'?<section><History list={data.audit}/></section>:page==='Models'?<>
+    <StoragePanel visible={page==='Storage'&&admin}/>
+    {page==='Storage'?null:page==='Monitoring'?<Monitoring data={data}/>:page==='Sessions'?<Sessions data={data}/>:page==='Events'?<section><div className="line"><h2>Recent events</h2><input placeholder="Filter events" value={query} onChange={e=>search(e.target.value)}/></div>{period&&<button onClick={()=>limit(null)}>{time(period[0])} – {time(period[1])} <X/></button>}<p>Showing matches from the latest 100 events</p>{data.stream.filter(e=>(!period||e.ts>=period[0]&&e.ts<=period[1])&&Object.values(e).join(' ').toLowerCase().includes(query.toLowerCase())).map(e=><article key={e.id}><div className="line"><b>{e.actor} · {e.kind.replaceAll('_',' ')}</b><small>{time(e.ts)}</small></div>{e.source} · {e.context?.layer} · {e.ip} · {e.target} · Risk {e.score??'pending'}</article>)}</section>:page==='Audit'?<section><History list={data.audit}/></section>:page==='Models'?<>
       <Benchmark/><p>{data.labels} confirmed labels · The newest 25% are held out for anomaly evaluation. Review false positives and misses before approval.</p>
       {models.map(m=><section key={m.id}><div className="line"><h2>{m.id.slice(0,8)} · {m.state}</h2>{admin&&m.state!=='active'&&<button onClick={()=>run('models/'+m.id+'/'+(m.state==='candidate'?'approve':'rollback'))}>{m.state==='candidate'?'Approve & activate':'Roll back'}</button>}</div>
       <small>{time(m.ts)}</small><p>{Object.entries(m.metrics).map(([k,v])=>k.replaceAll('_',' ')+': '+v).join(' · ')}</p></section>)}</>:<>

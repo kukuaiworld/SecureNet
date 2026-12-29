@@ -271,6 +271,7 @@ BRIDGE_PAIRING_TTL = _env_int("BRIDGE_PAIRING_TTL_SECONDS", 300, 60, 900)
 BRIDGE_SESSION_TTL = _env_int("BRIDGE_SESSION_TTL_SECONDS", 3600, 60, 86400)
 RATE_PAIRING_LIMIT = _env_int("RATE_PAIRING_LIMIT", 10, 1, 100)
 RATE_DEVICES_LIMIT = _env_int("RATE_DEVICES_LIMIT", 60, 1, 1000)
+RATE_STORAGE_LIMIT = _env_int("RATE_STORAGE_LIMIT", 30, 1, 1000)
 _RECEIPT_SEED = hmac.new(
     (os.getenv("DEVICE_RECEIPT_KEY") or source_key).encode("utf-8"),
     b"sentinel-ed25519-receipt-v2",
@@ -563,6 +564,11 @@ async def lifespan(app):
             load(model.id, model.digest, c)
         if demo and not c.execute(select(events)).first():
             replay(c)
+    try:
+        import backup_common
+        backup_common.load_backup_config(validate_for_scheduler=False)
+    except Exception as exc:
+        logging.warning("Backup configuration validation warning: %s", type(exc).__name__)
     yield
 
 app = FastAPI(lifespan=lifespan, openapi_url=None if hosted else "/openapi.json")
@@ -1416,6 +1422,97 @@ def admin_db_health(who=Depends(admin)):
             },
             "table_counts": table_counts,
         }
+
+_storage_cache = {"ts": 0.0, "payload": None}
+_storage_cache_lock = threading.Lock()
+STORAGE_CACHE_TTL = 30.0
+
+def _format_bytes(num):
+    if num is None:
+        return None
+    val = float(num)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{int(num)} B"
+
+@app.get("/api/admin/storage")
+def admin_storage(request: Request, who=Depends(admin)):
+    ip = client_ip(request)
+    consume_limit("storage", f"{who}:{ip}", RATE_STORAGE_LIMIT, 60, "/api/admin/storage", f"{who}:{ip}")
+    stamp = now()
+    with _storage_cache_lock:
+        if _storage_cache["payload"] is not None and (stamp - _storage_cache["ts"]) < STORAGE_CACHE_TTL:
+            return _storage_cache["payload"]
+    import migrate
+    import backup_common
+    import retention
+
+    warnings = []
+    with engine.connect() as c:
+        dialect = c.dialect.name
+        try:
+            current_rev = migrate.get_current_revision(c)
+            head_rev = migrate.get_head_revision()
+            migrate.validate_schema(c, require_head=True)
+            health_ok = True
+        except Exception:
+            c.rollback()
+            current_rev = None
+            head_rev = migrate.get_head_revision()
+            health_ok = False
+        try:
+            if dialect == "sqlite":
+                ps = int(c.execute(text("PRAGMA page_size")).scalar_one())
+                pc = int(c.execute(text("PRAGMA page_count")).scalar_one())
+                db_size = ps * pc
+            else:
+                db_size = int(c.execute(text("SELECT pg_database_size(current_database())")).scalar_one())
+        except Exception:
+            c.rollback()
+            db_size = None
+        try:
+            retention_info = retention.preview_retention_summary(c, now_ts=stamp)
+        except Exception:
+            c.rollback()
+            retention_info = {
+                "dry_run_only": True,
+                "apply_enabled": False,
+                "policy": {},
+                "eligible_counts": {},
+                "total_eligible": 0,
+                "protected_counts": {},
+                "holds_active": {},
+                "unavailable": True,
+            }
+            warnings.append("Retention dry-run preview is currently unavailable.")
+
+    backup_info = backup_common.public_backup_overview()
+    warnings.extend(backup_info.get("warnings") or [])
+    if not health_ok:
+        warnings.append("Database schema validation failed or revision is behind head.")
+    if retention_info.get("apply_enabled"):
+        warnings.append("Destructive retention apply mode is enabled; ensure recent verified backups exist.")
+
+    payload = {
+        "checked_at": stamp,
+        "database": {
+            "dialect": dialect,
+            "health_ok": health_ok,
+            "revision": current_rev,
+            "head": head_rev,
+            "size_bytes": db_size,
+            "size_display": _format_bytes(db_size),
+        },
+        "backup": backup_info,
+        "retention": retention_info,
+        "warnings": warnings,
+    }
+    with _storage_cache_lock:
+        _storage_cache["ts"] = stamp
+        _storage_cache["payload"] = payload
+    return payload
 
 @app.get("/api/benchmark")
 def benchmark_report(request: Request, who=Depends(user)):

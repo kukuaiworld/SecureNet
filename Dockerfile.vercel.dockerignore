@@ -6,6 +6,8 @@
 !db.py
 !detector.py
 !migrate.py
+!backup_common.py
+!retention.py
 !alembic.ini
 !migrations/
 !migrations/**

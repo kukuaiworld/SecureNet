@@ -57,6 +57,14 @@ project before opening traffic. Ordinary preview deployments do not run daemons.
   of trusted versions. Account password changes also require updating stored
   hashes and revoking sessions. Changing environment values alone fails startup.
   Do not attach the local database or import untrusted joblib data.
+- **Backups & retention on serverless deployments:** Vercel containers have no
+  persistent local storage; do not set `BACKUP_DIRECTORY` on Vercel. Enable
+  managed PostgreSQL automated backups and PITR, and schedule external
+  encrypted logical dumps (`python backup.py create` with `BACKUP_PG_URL` using
+  a read-only `sslmode=verify-full` role and `BACKUP_ENCRYPTION_REQUIRED=1`) from
+  an off-platform runner into encrypted object storage with separate key custody.
+  See `docs/BACKUP_RECOVERY.md`, `docs/DATA_RETENTION.md`, and
+  `docs/DISASTER_RECOVERY.md`.
 
 ## Release gates
 

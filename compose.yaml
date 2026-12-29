@@ -1,5 +1,7 @@
 x-service: &service
-  build: .
+  build:
+    context: .
+    target: runtime
   restart: unless-stopped
   security_opt: ["no-new-privileges:true"]
   volumes:
@@ -37,6 +39,8 @@ services:
       MIGRATE_DB_PASSWORD: ${MIGRATE_DB_PASSWORD:-}
       APP_DB_USER: ${APP_DB_USER:-}
       APP_DB_PASSWORD: ${APP_DB_PASSWORD:-}
+      BACKUP_DB_USER: ${BACKUP_DB_USER:-}
+      BACKUP_DB_PASSWORD: ${BACKUP_DB_PASSWORD:-}
     volumes:
       - data:/var/lib/postgresql/data
       - ./db-init/01-least-privilege.sh:/docker-entrypoint-initdb.d/01-least-privilege.sh:ro
@@ -46,7 +50,9 @@ services:
       interval: 3s
       retries: 30
   migrate:
-    build: .
+    build:
+      context: .
+      target: runtime
     restart: "no"
     security_opt: ["no-new-privileges:true"]
     command: python migrate.py upgrade
@@ -72,6 +78,16 @@ services:
       BRIDGE_SESSION_TTL_SECONDS: ${BRIDGE_SESSION_TTL_SECONDS:-3600}
       FRONTEND_PORT: ${FRONTEND_PORT:-8080}
       TRUSTED_ORIGINS: ${TRUSTED_ORIGINS:-}
+      BACKUP_ENABLED: ${BACKUP_ENABLED:-0}
+      BACKUP_DIRECTORY: /app/backups
+      BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-7}
+      BACKUP_MAX_COUNT: ${BACKUP_MAX_COUNT:-14}
+      BACKUP_ENCRYPTION_REQUIRED: ${BACKUP_ENCRYPTION_REQUIRED:-0}
+      BACKUP_MIN_FREE_SPACE_MB: ${BACKUP_MIN_FREE_SPACE_MB:-256}
+    volumes:
+      - artifacts:/app/models
+      - backups:/app/backups:ro
     ports: ["127.0.0.1:${API_PORT:-8000}:8000"]
     networks: [frontend, internal]
     depends_on:
@@ -88,10 +104,40 @@ services:
     depends_on:
       api:
         condition: service_healthy
+  backup:
+    profiles: ["backup"]
+    build:
+      context: .
+      target: backup
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    command: python backup_scheduler.py
+    environment:
+      BACKUP_PG_URL: postgresql+psycopg://${BACKUP_DB_USER:-ids}:${BACKUP_DB_PASSWORD:-${DB_PASSWORD:?run node setup.mjs}}@db/ids
+      BACKUP_ENABLED: ${BACKUP_ENABLED:-0}
+      BACKUP_DIRECTORY: /app/backups
+      BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-7}
+      BACKUP_MAX_COUNT: ${BACKUP_MAX_COUNT:-14}
+      BACKUP_TIMEOUT_SECONDS: ${BACKUP_TIMEOUT_SECONDS:-300}
+      BACKUP_VERIFY_ENABLED: ${BACKUP_VERIFY_ENABLED:-1}
+      BACKUP_ENCRYPTION_REQUIRED: ${BACKUP_ENCRYPTION_REQUIRED:-1}
+      BACKUP_ENCRYPTION_KEY: ${BACKUP_ENCRYPTION_KEY:-}
+      BACKUP_MIN_FREE_SPACE_MB: ${BACKUP_MIN_FREE_SPACE_MB:-256}
+      BACKUP_MAX_RETRIES: ${BACKUP_MAX_RETRIES:-2}
+      MODEL_DIR: /app/models
+    volumes:
+      - backups:/app/backups
+      - artifacts:/app/models:ro
+    networks: [internal]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
 networks:
   frontend:
   internal:
     internal: true
 volumes:
   artifacts:
+  backups:
   data:

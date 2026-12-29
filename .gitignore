@@ -17,3 +17,16 @@ agent*.log
 local-server*.log
 UNSW_NB15_*-set.csv
 flow.joblib
+backups/
+*.senc
+*.dump
+*.sqlite
+*.sqlite.gz
+*.backup.lock
+*.retention.lock
+*.scheduler.lock
+.backup-status.json
+*.key
+pgpass
+pgpass.conf
+backup-benchmark-*.json
