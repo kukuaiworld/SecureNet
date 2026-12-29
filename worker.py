@@ -1,8 +1,17 @@
 import logging
+import os
+import socket
 import time
+import uuid
 from sqlalchemy import select, delete, update, and_, or_
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from db import engine, jobs, cases, events, active, lock, log, heartbeat
 from detector import detect, load
+
+WORKER_STALE_SECONDS = max(5, int(os.getenv("WORKER_STALE_SECONDS", "16")))
+WORKER_PRUNE_SECONDS = max(WORKER_STALE_SECONDS + 30, int(os.getenv("WORKER_PRUNE_SECONDS", "300")))
+WORKER_ID = (os.getenv("WORKER_ID") or f"{socket.gethostname()[:24]}-{os.getpid()}-{uuid.uuid4().hex[:8]}")[:64]
 
 def identity(row):
     ctx=row.context or {}
@@ -63,16 +72,69 @@ def process(c, event_id):
                 log(c,"worker","escalation",case.id,f"{score} · {values['title']}")
             c.execute(update(cases).where(cases.c.id == case.id).values(**values))
 
-last_ping = 0
+last_ping = 0.0
+_last_pings = {}
 
-def step():
+def _heartbeat_upsert(c, worker_id, stamp):
+    ins = pg_insert(heartbeat) if c.dialect.name == "postgresql" else sqlite_insert(heartbeat)
+    stmt = ins.values(id=worker_id, ts=stamp).on_conflict_do_update(
+        index_elements=[heartbeat.c.id],
+        set_={"ts": stamp},
+    )
+    c.execute(stmt)
+
+def record_heartbeat(worker_id=None, stamp=None, force=False):
     global last_ping
-    if time.monotonic() - last_ping >= 5 or not last_ping:
+    wid = worker_id or WORKER_ID
+    now_mono = time.monotonic()
+    prev_mono = last_ping if worker_id is None else _last_pings.get(wid, 0.0)
+    if not force and prev_mono and now_mono - prev_mono < 5:
+        return
+    now_ts = time.time() if stamp is None else float(stamp)
+    with engine.begin() as c:
+        lock(c, "heartbeat")
+        prev_ts = c.scalar(select(heartbeat.c.ts).where(heartbeat.c.id == wid))
+        _heartbeat_upsert(c, wid, now_ts)
+        if prev_ts is not None and (now_ts - prev_ts) >= WORKER_STALE_SECONDS:
+            log(c, "worker", "worker_recovered", wid, f"gap={round(now_ts - prev_ts, 1)}s")
+        stale_cutoff = now_ts - WORKER_STALE_SECONDS
+        prune_cutoff = now_ts - WORKER_PRUNE_SECONDS
+        stale_rows = c.execute(
+            select(heartbeat.c.id, heartbeat.c.ts).where(
+                heartbeat.c.id != wid, heartbeat.c.ts <= stale_cutoff
+            )
+        ).all()
+        for row in stale_rows:
+            # Check audit once per stale worker timestamp window to avoid log spam.
+            from db import audit
+            logged = c.scalar(
+                select(audit.c.id).where(
+                    audit.c.action == "worker_stale",
+                    audit.c.target == row.id,
+                    audit.c.ts >= row.ts,
+                ).limit(1)
+            )
+            if not logged:
+                log(c, "worker", "worker_stale", row.id, f"age={round(now_ts - row.ts, 1)}s")
+            if row.ts <= prune_cutoff:
+                c.execute(delete(heartbeat).where(heartbeat.c.id == row.id))
+                log(c, "worker", "worker_pruned", row.id, f"age={round(now_ts - row.ts, 1)}s")
+    if worker_id is None:
+        last_ping = now_mono
+    else:
+        _last_pings[wid] = now_mono
+
+def remove_heartbeat(worker_id=None):
+    wid = worker_id or WORKER_ID
+    try:
         with engine.begin() as c:
             lock(c, "heartbeat")
-            if not c.execute(update(heartbeat).values(ts=time.time())).rowcount:
-                c.execute(heartbeat.insert().values(id="worker", ts=time.time()))
-        last_ping = time.monotonic()
+            c.execute(delete(heartbeat).where(heartbeat.c.id == wid))
+    except Exception:
+        pass
+
+def step(worker_id=None):
+    record_heartbeat(worker_id=worker_id)
     with engine.begin() as c:
         job = c.execute(select(jobs).where(jobs.c.attempts < 5).order_by(
             jobs.c.created).limit(1).with_for_update(skip_locked=True)).first()
@@ -97,16 +159,20 @@ if __name__ == "__main__":
     from db import hosted
     stop = Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
-    while not stop.is_set():
-        try:
-            if hosted:
-                with engine.connect() as c:
-                    model = active(c)
-                    load(model.id, model.digest, c)
-            while not stop.is_set():
-                if not step():
-                    stop.wait(.5)
-        except SQLAlchemyError as exc:
-            logging.warning("Database not ready (%s)", type(exc).__name__)
-            stop.wait(5)
+    try:
+        while not stop.is_set():
+            try:
+                if hosted:
+                    with engine.connect() as c:
+                        model = active(c)
+                        load(model.id, model.digest, c)
+                while not stop.is_set():
+                    if not step():
+                        stop.wait(.5)
+            except SQLAlchemyError as exc:
+                logging.warning("Database not ready (%s)", type(exc).__name__)
+                stop.wait(5)
+    finally:
+        if stop.is_set():
+            remove_heartbeat()
 

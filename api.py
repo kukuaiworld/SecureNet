@@ -610,6 +610,9 @@ def health(response: Response, require_worker: bool = False):
     model_info = {}
     worker_ok = False
     worker_age = None
+    active_workers = 0
+    stale_workers = 0
+    workers_info = []
     try:
         with engine.connect() as c:
             c.execute(text("SELECT 1"))
@@ -623,12 +626,28 @@ def health(response: Response, require_worker: bool = False):
             except Exception as exc:
                 model_info = {"error": type(exc).__name__}
             try:
-                worker_ts = c.scalar(select(heartbeat.c.ts).order_by(heartbeat.c.ts.desc()).limit(1))
-                if worker_ts is not None:
-                    worker_age = round(max(0.0, stamp - worker_ts), 2)
-                    worker_ok = (stamp - worker_ts) < WORKER_STALE_SECONDS
+                hb_rows = c.execute(
+                    select(heartbeat.c.id, heartbeat.c.ts).order_by(heartbeat.c.ts.desc()).limit(20)
+                ).all()
+                workers_info = []
+                active_workers = 0
+                stale_workers = 0
+                for row in hb_rows:
+                    age = round(max(0.0, stamp - row.ts), 2)
+                    is_online = (stamp - row.ts) < WORKER_STALE_SECONDS
+                    if is_online:
+                        active_workers += 1
+                    else:
+                        stale_workers += 1
+                    workers_info.append({"id": row.id, "status": "online" if is_online else "stale", "age_seconds": age})
+                if hb_rows:
+                    worker_age = workers_info[0]["age_seconds"]
+                    worker_ok = active_workers > 0
             except Exception:
                 worker_ok = False
+                active_workers = 0
+                stale_workers = 0
+                workers_info = []
     except Exception:
         db_ok = False
     ok = db_ok and model_ok and (not require_worker or worker_ok)
@@ -651,7 +670,14 @@ def health(response: Response, require_worker: bool = False):
         "source_sha256": SOURCE_SHA256,
         "database": {"ok": db_ok, "dialect": dialect},
         "model": {"ok": model_ok, **model_info},
-        "worker": {"ok": worker_ok, "age_seconds": worker_age, "stale_after_seconds": WORKER_STALE_SECONDS},
+        "worker": {
+            "ok": worker_ok,
+            "age_seconds": worker_age,
+            "stale_after_seconds": WORKER_STALE_SECONDS,
+            "active_workers": active_workers,
+            "stale_workers": stale_workers,
+            "workers": workers_info,
+        },
     }
 
 @app.get("/api/csrf")
@@ -1239,6 +1265,12 @@ def dashboard(request: Request, who=Depends(user), sid: str = Cookie(""), hours:
             events.c.id, events.c.actor, events.c.kind, events.c.ts, events.c.score,
             events.c.source, events.c.target, events.c.ip, events.c.context, events.c.session)
             .order_by(events.c.ts.desc()).limit(MAX_DASHBOARD_STREAM))]
+        hb_rows = c.execute(
+            select(heartbeat.c.id, heartbeat.c.ts).order_by(heartbeat.c.ts.desc()).limit(20)
+        ).all()
+        active_w = sum(1 for r in hb_rows if (stamp - r.ts) < WORKER_STALE_SECONDS)
+        stale_w = len(hb_rows) - active_w
+        worker_summary = {"active": active_w, "stale": stale_w}
         return dict(role=who, csrf=_session_csrf(sid), demo=demo, clock=stamp, hours=hours, counts=counts,
                     sensors=rows(c,select(events.c.ts,events.c.kind,events.c.context,events.c.features)
                         .where(events.c.source=="windows",events.c.kind.in_(["flow","snapshot"]))
@@ -1247,7 +1279,8 @@ def dashboard(request: Request, who=Depends(user), sid: str = Cookie(""), hours:
                         func.max(events.c.ts).label("end"),func.count().label("count"),
                         func.max(events.c.score).label("risk")).where(events.c.session.is_not(None))
                         .group_by(events.c.session).order_by(func.max(events.c.ts).desc()).limit(MAX_DASHBOARD_SESSIONS)),
-                    worker=c.scalar(select(heartbeat.c.ts).order_by(heartbeat.c.ts.desc()).limit(1)),
+                    worker=hb_rows[0].ts if hb_rows else None,
+                    worker_summary=worker_summary,
                     database=c.dialect.name if who != "viewer" else None,
                     stream=stream,
                     events=c.scalar(select(func.count()).select_from(events)),

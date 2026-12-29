@@ -1,6 +1,6 @@
-"""Multi-worker PostgreSQL SKIP LOCKED, advisory lock, retry, and heartbeat tests (Task 04A).
+"""Multi-worker PostgreSQL SKIP LOCKED, advisory lock, retry, and per-worker heartbeat tests (Task 04A / 04A.1).
 
-Runs only when SENTINEL_PG_URL points to a live disposable PostgreSQL database.
+Runs only when SENTINEL_PG_URL (or SENTINEL_PG_MW_URL) points to a live disposable PostgreSQL database.
 """
 import os
 import subprocess
@@ -16,7 +16,7 @@ PG_URL = os.getenv("SENTINEL_PG_MW_URL") or os.getenv("SENTINEL_PG_URL", "")
 
 
 @pytest.mark.skipif(not PG_URL, reason="SENTINEL_PG_URL not configured")
-def test_postgresql_multiworker_locking_retries_and_aggregate_heartbeat():
+def test_postgresql_multiworker_locking_retries_and_individual_heartbeats():
     with tempfile.TemporaryDirectory() as tmp:
         env = {
             k: v for k, v in os.environ.items()
@@ -69,10 +69,11 @@ def test_postgresql_multiworker_locking_retries_and_aggregate_heartbeat():
                 for item in payloads:
                     assert client.post("/api/events", headers=src_hdr, json=item).status_code == 202
 
-                # 2. Drain concurrently across 4 worker threads (real PG SKIP LOCKED + advisory locks)
-                def drain_worker(_):
+                # 2. Drain concurrently across 4 distinct worker IDs (SKIP LOCKED + advisory locks + individual heartbeats)
+                def drain_worker(idx):
+                    wid = f"pg-w{idx}-{tag}"
                     worked = 0
-                    while worker.step():
+                    while worker.step(worker_id=wid):
                         worked += 1
                     return worked
 
@@ -84,9 +85,34 @@ def test_postgresql_multiworker_locking_retries_and_aggregate_heartbeat():
                     inc = c.execute(select(db.cases).where(db.cases.c.actor.like(f"mwtest.{tag}.%"))).all()
                     assert len(inc) == 4, len(inc)
                     assert {r.score for r in inc} == {90}, [r.score for r in inc]
-                    assert c.scalar(select(func.count()).select_from(db.heartbeat)) == 1
+                    hb_ids = {r.id for r in c.execute(select(db.heartbeat)).all()}
+                    for idx in range(4):
+                        assert f"pg-w{idx}-{tag}" in hb_ids, hb_ids
 
-                # 3. Verify rollback + 5-attempt dead-letter handling on poison event without blocking sibling
+                # 3. Stale worker detection, recovery, pruning, and clean removal
+                stale_id = f"pg-stale-{tag}"
+                t_now = time.time()
+                worker.record_heartbeat(worker_id=stale_id, stamp=t_now - 30, force=True)
+                h = client.get("/health").json()["worker"]
+                assert h["ok"] is True and h["stale_workers"] >= 1 and h["active_workers"] >= 4
+                # Trigger stale audit detection from an active worker
+                worker.record_heartbeat(worker_id=f"pg-w0-{tag}", stamp=t_now, force=True)
+                with db.engine.connect() as c:
+                    stale_logged = c.scalar(select(func.count()).select_from(db.audit).where(
+                        db.audit.c.action == "worker_stale", db.audit.c.target == stale_id))
+                    assert stale_logged == 1
+                # Recover stale worker and confirm worker_recovered audit
+                worker.record_heartbeat(worker_id=stale_id, stamp=t_now + 1, force=True)
+                with db.engine.connect() as c:
+                    rec_logged = c.scalar(select(func.count()).select_from(db.audit).where(
+                        db.audit.c.action == "worker_recovered", db.audit.c.target == stale_id))
+                    assert rec_logged == 1
+                # Clean shutdown removal
+                worker.remove_heartbeat(stale_id)
+                with db.engine.connect() as c:
+                    assert c.scalar(select(db.heartbeat.c.id).where(db.heartbeat.c.id == stale_id)) is None
+
+                # 4. Rollback + 5-attempt dead-letter handling on poison event without blocking sibling
                 good_ext = f"mw-good-{tag}"
                 bad_ext = f"mw-bad-{tag}"
                 for ext in (bad_ext, good_ext):
@@ -107,7 +133,7 @@ def test_postgresql_multiworker_locking_retries_and_aggregate_heartbeat():
 
                 with patch.object(worker, "process", side_effect=flaky_process):
                     for _ in range(10):
-                        if not worker.step():
+                        if not worker.step(worker_id=f"pg-w0-{tag}"):
                             break
 
                 with db.engine.connect() as c:
