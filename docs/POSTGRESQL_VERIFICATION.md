@@ -66,7 +66,7 @@ Get-Content -Raw verify_database.py | docker compose -p sentinel-task04a exec -T
 
 # Run automated PG tests inside the internal network against disposable DBs
 # (sets SENTINEL_PG_URL and SENTINEL_PG_MW_URL to two empty DBs owned by APP_DB_USER)
-pytest -v -p no:cacheprovider test_postgresql.py test_multiworker.py
+pytest -v -p no:cacheprovider backend/test_postgresql.py backend/test_multiworker.py
 ```
 
 When `SENTINEL_PG_URL` is unset, `test_postgresql.py` and `test_multiworker.py` skip cleanly so host SQLite runs remain green.

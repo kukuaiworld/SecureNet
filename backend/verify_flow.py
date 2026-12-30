@@ -11,7 +11,7 @@ from benchmark import FIELDS, EXCLUDED, read, predict
 from detector import detect, flow_bundle
 
 def main():
-    report=json.loads(Path('benchmark.json').read_text())
+    report=json.loads(Path(__file__).with_name('benchmark.json').read_text())
     bundle=flow_bundle()
     _,_,_,selected,rf_cut,iso_cut=bundle
     assert selected==report["selected"]

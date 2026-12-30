@@ -26,7 +26,7 @@ if ($Port -lt 1 -or $Port -gt 65535) {
 
 $Python = Join-Path $Root '.venv\Scripts\python.exe'
 if (-not (Test-Path $Python)) {
-    throw "Virtual environment missing at $Python. Create .venv and install requirements.txt and requirements-agent.txt first."
+    throw "Virtual environment missing at $Python. Create .venv and install backend/requirements.txt and backend/requirements-agent.txt first."
 }
 
 & $Python -c "import fastapi, uvicorn, sqlalchemy, sklearn, httpx, psutil, pwdlib, cryptography" | Out-Null
@@ -85,14 +85,14 @@ $env:API_PORT = "$Port"
 if ($Background) {
     $outLog = Join-Path $Root 'local-server.out.log'
     $errLog = Join-Path $Root 'local-server.err.log'
-    $proc = Start-Process -FilePath $Python -ArgumentList 'local.py' -WorkingDirectory $Root `
+    $proc = Start-Process -FilePath $Python -ArgumentList 'backend/local.py' -WorkingDirectory $Root `
         -RedirectStandardOutput $outLog -RedirectStandardError $errLog -WindowStyle Hidden -PassThru
     Write-Output "Started Sentinel IDS local.py (PID $($proc.Id)) on http://127.0.0.1:$Port"
-    & $Python (Join-Path $Root 'verify_runtime.py') --url "http://127.0.0.1:$Port" --wait $WaitSeconds
+    & $Python (Join-Path $Root 'backend/verify_runtime.py') --url "http://127.0.0.1:$Port" --wait $WaitSeconds
     if ($LASTEXITCODE -ne 0) {
         throw "Runtime verification failed after startup. Check $errLog"
     }
 } else {
     Write-Output "Starting Sentinel IDS local.py in foreground on http://127.0.0.1:$Port (Ctrl+C to stop)"
-    & $Python (Join-Path $Root 'local.py')
+    & $Python (Join-Path $Root 'backend/local.py')
 }

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import httpx
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def read_env(path):
@@ -40,7 +40,7 @@ def source_digest(root):
 def verify(base_url, wait_seconds=0, skip_auth=False, check_disk=True):
     base_url = base_url.rstrip("/")
     pkg_version = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"]
-    expected_source = source_digest(ROOT) if check_disk else None
+    expected_source = source_digest(ROOT / "backend") if check_disk else None
     env = read_env(Path(os.getenv("SENTINEL_ENV_FILE", str(ROOT / ".env"))))
 
     with httpx.Client(base_url=base_url, trust_env=False, timeout=5) as client:

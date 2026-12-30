@@ -181,8 +181,12 @@ def _source_digest():
 
 SOURCE_SHA256 = None if hosted else _source_digest()
 
+_BASE = Path(__file__).resolve().parent
+_DIST = _BASE.parent / "dist" if _BASE.name == "backend" and not hosted else Path("dist")
+
+
 def _frontend_info():
-    path = Path("dist/version.json")
+    path = _DIST / "version.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
@@ -1704,7 +1708,7 @@ def admin_storage(request: Request, who=Depends(admin)):
 def benchmark_report(request: Request, who=Depends(user)):
     ip = client_ip(request)
     consume_limit("benchmark", f"{who}:{ip}", RATE_BENCHMARK_LIMIT, 60, "/api/benchmark", f"{who}:{ip}")
-    path=Path("benchmark.json")
+    path=_BASE / "benchmark.json"
     if hosted or not path.exists():
         return {}
     return dict(json.loads(path.read_text()),installed=Path("flow.joblib").is_file())
@@ -1797,5 +1801,4 @@ def promote(key: str, action: Literal["approve", "rollback"], who=Depends(admin_
         log(c, who, action, key, "Previous "+old.id)
     return {"ok": True}
 
-app.mount("/", StaticFiles(directory="dist", html=True, check_dir=False))
-
+app.mount("/", StaticFiles(directory=_DIST, html=True, check_dir=False))

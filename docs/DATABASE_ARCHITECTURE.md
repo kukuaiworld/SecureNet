@@ -65,7 +65,7 @@ Verified live against PostgreSQL `17.12` (and matching SQLite `sentinel.db`):
 
 - **Hosted (`SECURENET_HOSTED=1` / `VERCEL=1`):** requires managed PostgreSQL with `sslmode=verify-full` (auto-upgrades Neon pooled hosts), `pool_size=2`, `max_overflow=2`, `pool_recycle=300`, `prepare_threshold=None`, `connect_timeout=10`, `pool_pre_ping=True`, `hide_parameters=True`.
 - **Self-hosted PostgreSQL (`compose.yaml`):** `pool_pre_ping=True`, `hide_parameters=True`, configurable via `DB_POOL_SIZE` (default `5`), `DB_MAX_OVERFLOW` (`10`), `DB_POOL_RECYCLE` (`300`), and `DB_CONNECT_TIMEOUT` (`10`).
-- **Least-privilege 3-role separation (`db-init/01-least-privilege.sh`, `compose.yaml`):**
+- **Least-privilege 3-role separation (`backend/db-init/01-least-privilege.sh`, `compose.yaml`):**
   - `ids` initializes the database and runs `REVOKE CREATE ON SCHEMA public FROM PUBLIC`.
   - `MIGRATE_DB_USER` (`sentinel_migrate`, `NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT`) owns the schema and executes the one-shot `migrate` service (`python migrate.py upgrade`, `restart: "no"`).
   - `APP_DB_USER` (`sentinel_app`, `NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT`) has `CREATE` on `public` revoked, DML-only privileges on the 15 application tables, and **`SELECT`-only** access on `alembic_version`. Verified live in Task 04B: `CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, and `UPDATE`/`DELETE`/`INSERT` on `alembic_version` all fail with `InsufficientPrivilege`. `api` and `worker` receive no `MIGRATE_DB_PASSWORD` or `DB_PASSWORD`, and start with `AUTO_MIGRATE=0`.

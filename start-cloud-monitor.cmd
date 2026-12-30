@@ -5,11 +5,11 @@ echo Copy the fresh single-use approval code printed below when prompted.
 echo Optional env vars: BRIDGE_PORT, BRIDGE_TRUSTED_ORIGINS, BRIDGE_RECEIPT_PUBLIC_KEY, BRIDGE_APPROVAL_TTL_SECONDS.
 echo Press Ctrl+C here to quit.
 if exist ".venv-agent\Scripts\python.exe" (
-  ".venv-agent\Scripts\python.exe" agent.py --bridge
+  ".venv-agent\Scripts\python.exe" backend\agent.py --bridge
 ) else if exist ".venv\Scripts\python.exe" (
-  ".venv\Scripts\python.exe" agent.py --bridge
+  ".venv\Scripts\python.exe" backend\agent.py --bridge
 ) else if exist ".python\python.exe" (
-  ".python\python.exe" agent.py --bridge
+  ".python\python.exe" -c "import sys,runpy;sys.path.insert(0,'backend');runpy.run_module('agent',run_name='__main__')" --bridge
 ) else (
-  python agent.py --bridge
+  python backend\agent.py --bridge
 )

@@ -45,7 +45,7 @@ def test_health_endpoints_and_windows_route():
 
             import api, db, worker
 
-            expected_version = json.loads(Path("package.json").read_text(encoding="utf-8"))["version"]
+            expected_version = json.loads(Path("../package.json").read_text(encoding="utf-8"))["version"]
             with TestClient(api.app) as client:
                 assert "/api/windows" in client.get("/openapi.json").json()["paths"]
                 assert client.post("/api/windows", json=[]).status_code == 401
@@ -123,11 +123,11 @@ def test_legacy_sqlite_schema_adds_model_bytes_preserving_rows():
         db_file = tmp_path / "legacy.db"
         model_dir = tmp_path / "models"
         model_dir.mkdir()
-        source_db = ROOT / "sentinel.db"
-        if source_db.is_file() and (ROOT / "models").is_dir():
+        source_db = ROOT.parent / "sentinel.db"
+        if source_db.is_file() and (ROOT.parent / "models").is_dir():
             with closing(sqlite3.connect(f"file:{source_db.as_posix()}?mode=ro", uri=True)) as src, closing(sqlite3.connect(db_file)) as dst:
                 src.backup(dst)
-            for item in (ROOT / "models").glob("*.joblib"):
+            for item in (ROOT.parent / "models").glob("*.joblib"):
                 shutil.copy2(item, model_dir / item.name)
             with closing(sqlite3.connect(db_file)) as con:
                 con.execute("DROP TABLE IF EXISTS model_bytes")

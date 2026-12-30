@@ -15,8 +15,8 @@ Sentinel IDS is a functional, well-structured defensive detection and review pro
 
 | Check | Status | Actual Observed Evidence |
 | --- | --- | --- |
-| `pytest -v -p no:cacheprovider test_system.py test_database_url.py` | **PASS** | `7 passed, 1 warning in 25.79s` (Python 3.11.15 in `.venv`) |
-| `python -B check_hosted.py` | **PASS** | `Hosted checks passed` (simulated hosted policy on in-memory SQLite) |
+| `pytest -v -p no:cacheprovider backend/test_system.py backend/test_database_url.py` | **PASS** | `7 passed, 1 warning in 25.79s` (Python 3.11.15 in `.venv`) |
+| `python -B backend/check_hosted.py` | **PASS** | `Hosted checks passed` (simulated hosted policy on in-memory SQLite) |
 | `npm.cmd run build` | **PASS** | `dist/app.js` (251.1 KB), `dist/app.css` (8.6 KB), `dist/index.html` built in `1773ms` |
 | UI smoke test (`smoke_ui.mjs` logic vs `127.0.0.1:8000`) | **PASS** | `Passed login, activity, risk, evidence, monitoring, sessions, benchmark, simulated notification and logout` |
 | `docker compose config --quiet` | **PASS** | Exit code `0` (YAML syntax/interpolation valid) |

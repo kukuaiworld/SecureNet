@@ -32,8 +32,8 @@
 
 ## 2. Safety Controls
 
-1. **Dry-run by default:** `python retention.py preview` and the Storage & Backups admin dashboard **never delete rows**.
-2. **Double gate for destructive runs:** `python retention.py apply` requires **both**:
+1. **Dry-run by default:** `python backend/retention.py preview` and the Storage & Backups admin dashboard **never delete rows**.
+2. **Double gate for destructive runs:** `python backend/retention.py apply` requires **both**:
    - `--confirm-non-production` (or explicit `RETENTION_APPLY_ENABLED=1`), **and**
    - `--backup-dir` containing a **verified** backup for the matching database engine newer than `RETENTION_MAX_BACKUP_AGE_HOURS` (default `24h`).
 3. **Investigation holds:** Protect specific records via `--hold-incident`, `--hold-actor`, `--hold-session`, `--hold-file` (JSON), or `RETENTION_HOLD_INCIDENTS` / `RETENTION_HOLD_ACTORS` / `RETENTION_HOLD_SESSIONS`.
@@ -49,11 +49,11 @@
 
 ```powershell
 # Preview eligible and preserved counts (safe read-only dry-run)
-.\.venv\Scripts\python.exe retention.py preview --source sqlite:///sentinel.db --json
+.\.venv\Scripts\python.exe backend/retention.py preview --source sqlite:///sentinel.db --json
 
 # Preview with an investigation hold
-.\.venv\Scripts\python.exe retention.py preview --source sqlite:///sentinel.db --hold-actor suspect.user --hold-incident inc-123
+.\.venv\Scripts\python.exe backend/retention.py preview --source sqlite:///sentinel.db --hold-actor suspect.user --hold-incident inc-123
 
 # Apply ONLY on an isolated/disposable DB with a fresh verified backup
-.\.venv\Scripts\python.exe retention.py apply --source sqlite:///C:/Temp/disposable.db --backup-dir C:/Temp/backups --confirm-non-production
+.\.venv\Scripts\python.exe backend/retention.py apply --source sqlite:///C:/Temp/disposable.db --backup-dir C:/Temp/backups --confirm-non-production
 ```

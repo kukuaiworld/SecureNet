@@ -64,6 +64,7 @@ from verify_backup import (
 
 _FORBIDDEN_RESTORE_DIRS: frozenset[str] = frozenset({
     ".git",
+    "backend",
     "web",
     "dist",
     "migrations",
@@ -484,7 +485,7 @@ def restore_backup(
         # Validate Alembic schema & connectivity in isolated subprocess first
         mig_proc = subprocess.run(
             [sys.executable, "-B", "migrate.py", "validate"],
-            cwd=str(ROOT),
+            cwd=str(Path(__file__).resolve().parent),
             env=iso_env,
             capture_output=True,
             text=True,
@@ -507,7 +508,7 @@ def restore_backup(
                     "r = c.__enter__().get('/health'); "
                     "print(r.status_code); c.__exit__(None, None, None)",
                 ],
-                cwd=str(ROOT),
+                cwd=str(Path(__file__).resolve().parent),
                 env=iso_env,
                 capture_output=True,
                 text=True,
@@ -553,7 +554,7 @@ def restore_backup(
                     "worker.step(worker_id='restore-probe'); "
                     "print('OK')",
                 ],
-                cwd=str(ROOT),
+                cwd=str(Path(__file__).resolve().parent),
                 env=iso_env,
                 capture_output=True,
                 text=True,

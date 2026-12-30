@@ -73,7 +73,7 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 | `BACKUP_COMPRESS` | `1` | Gzip compression for SQLite backups (`pg_dump -Fc` is natively compressed) |
 | `BACKUP_HARDENED` | `0` | Enforces mandatory encryption |
 | `BACKUP_PG_URL` | *(empty)* | Dedicated read-only PostgreSQL URL for `backup` service / CLI |
-| `BACKUP_DB_USER` / `BACKUP_DB_PASSWORD` | `sentinel_backup` / *(unset)* | Optional read-only PostgreSQL role created by `db-init/01-least-privilege.sh` |
+| `BACKUP_DB_USER` / `BACKUP_DB_PASSWORD` | `sentinel_backup` / *(unset)* | Optional read-only PostgreSQL role created by `backend/db-init/01-least-privilege.sh` |
 
 ---
 
@@ -84,20 +84,20 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 $env:BACKUP_DIRECTORY = 'E:\SentinelBackups'
 $env:BACKUP_ENCRYPTION_KEY = '<64-hex-key>'
 $env:BACKUP_ENCRYPTION_REQUIRED = '1'
-.\.venv\Scripts\python.exe backup.py create --source sqlite:///sentinel.db --model-dir models
+.\.venv\Scripts\python.exe backend/backup.py create --source sqlite:///sentinel.db --model-dir models
 
 # List, inspect, and deeply verify
-.\.venv\Scripts\python.exe backup.py list
-.\.venv\Scripts\python.exe backup.py inspect <backup_id>
-.\.venv\Scripts\python.exe verify_backup.py <backup_id> --deep --record-status
+.\.venv\Scripts\python.exe backend/backup.py list
+.\.venv\Scripts\python.exe backend/backup.py inspect <backup_id>
+.\.venv\Scripts\python.exe backend/verify_backup.py <backup_id> --deep --record-status
 
 # Check storage usage and scheduler/last-success status
-.\.venv\Scripts\python.exe backup.py storage --source sqlite:///sentinel.db --model-dir models
-.\.venv\Scripts\python.exe backup.py status
+.\.venv\Scripts\python.exe backend/backup.py storage --source sqlite:///sentinel.db --model-dir models
+.\.venv\Scripts\python.exe backend/backup.py status
 
 # Preview backup archive retention (dry-run by default) and apply when desired
-.\.venv\Scripts\python.exe backup.py retention
-.\.venv\Scripts\python.exe backup.py retention --apply
+.\.venv\Scripts\python.exe backend/backup.py retention
+.\.venv\Scripts\python.exe backend/backup.py retention --apply
 ```
 
 The Windows collector queue (`agent.db`) is strictly excluded from application backups and is never copied, modified, or reset.
@@ -122,7 +122,7 @@ docker compose --profile backup run --rm backup python backup.py create --verify
 
 **PostgreSQL client/server compatibility & cluster dependencies:**
 - `backup.py` checks `pg_dump --version` major >= server major before dumping and fails clearly if incompatible. Note: Debian's default `postgresql-client` package may lag PostgreSQL 17 depending on base image release; install `postgresql-client-17` from PGDG if `pg_dump` reports a major version mismatch against `postgres:17-alpine`.
-- Logical `pg_dump --format=custom --no-owner --no-privileges` dumps database objects, rows, indexes, constraints, and `alembic_version`, **not** cluster-level roles, passwords, `ALTER DEFAULT PRIVILEGES`, TLS certificates, `.env` secrets, or `BACKUP_ENCRYPTION_KEY`. Re-create `sentinel_migrate`, `sentinel_app`, and `sentinel_backup` roles and grants via `db-init/01-least-privilege.sh` or operator SQL before switching traffic to a restored cluster.
+- Logical `pg_dump --format=custom --no-owner --no-privileges` dumps database objects, rows, indexes, constraints, and `alembic_version`, **not** cluster-level roles, passwords, `ALTER DEFAULT PRIVILEGES`, TLS certificates, `.env` secrets, or `BACKUP_ENCRYPTION_KEY`. Re-create `sentinel_migrate`, `sentinel_app`, and `sentinel_backup` roles and grants via `backend/db-init/01-least-privilege.sh` or operator SQL before switching traffic to a restored cluster.
 
 ---
 
@@ -131,7 +131,7 @@ docker compose --profile backup run --rm backup python backup.py create --verify
 No Windows startup entries or privileged scheduled tasks are installed automatically. Operators who want scheduled local runs may manually register a **non-privileged** Task Scheduler entry for their user account invoking:
 
 ```powershell
-.\.venv\Scripts\python.exe backup_scheduler.py --once
+.\.venv\Scripts\python.exe backend/backup_scheduler.py --once
 ```
 
 Store `BACKUP_ENCRYPTION_KEY` in a user-restricted `BACKUP_ENCRYPTION_KEY_FILE` outside the backup directory and repository.
