@@ -11,6 +11,7 @@ COPY requirements.txt .
 ENV PATH="/opt/venv/bin:$PATH"
 RUN python -m venv /opt/venv && /opt/venv/bin/python -m pip install --no-cache-dir -r requirements.txt
 COPY api.py db.py detector.py migrate.py backup_common.py retention.py windows_events.py windows_diagnostics.py alembic.ini ./
+COPY request_model.py detection_input.py request9.json infiltration9.json ./
 COPY migrations ./migrations
 COPY --from=ui /ui/dist dist
 RUN test -s /etc/ssl/certs/ca-certificates.crt

@@ -136,6 +136,15 @@ def detect(history, model, related=None):
     signals = {}
     deviations={}
     classification={}
+    detection = ctx.get("detection") if last.source == "gateway" else None
+    if detection:
+        features["sample_score"] = detection["score"]
+        deviations["sample"] = detection
+        if detection["alert"]:
+            if detection["model"] == "infiltration9":
+                signals["Possible infiltration pattern"] = 72
+            else:
+                signals["Suspicious HTTP request"] = 78
     if ctx.get("flow_features") and Path("flow.joblib").is_file():
         from benchmark import predict
         bundle=flow_bundle()
