@@ -20,3 +20,7 @@ pgpass
 .env
 .backup-status.json
 .tmp-*
+!request_model.py
+!detection_input.py
+!request9.json
+!infiltration9.json

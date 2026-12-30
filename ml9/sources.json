@@ -1,0 +1,42 @@
+{
+  "http8/csic.zip": [
+    "https://www.kaggle.com/api/v1/datasets/download/ispangler/csic-2010-web-application-attacks",
+    "67d7c414c730f51b46930cdf85a852f646137903108859816eded6a9fe3d01c2"
+  ],
+  "http8/params.zip": [
+    "https://www.kaggle.com/api/v1/datasets/download/evg3n1j/httpparamsdataset",
+    "6663a7be4333e0acc1beb9eea749bba3801280c4e46150668dcd2a743a8592be"
+  ],
+  "http8/train.parquet": [
+    "https://huggingface.co/datasets/SecureAI-SE/http-attack-requests/resolve/main/data/train-00000-of-00001.parquet",
+    "0f73700a70327a8ef7ef6c9ec0e51a84f2f0ff0ad9b4bb01376156e28635772d"
+  ],
+  "http8/validation.parquet": [
+    "https://huggingface.co/datasets/SecureAI-SE/http-attack-requests/resolve/main/data/validation-00000-of-00001.parquet",
+    "ca0da9cbc2a7b12c2c94887a51a50064a38cd74333d144ef25763253feb5dcb3"
+  ],
+  "http8/sql.zip": [
+    "https://www.kaggle.com/api/v1/datasets/download/syedsaqlainhussain/sql-injection-dataset",
+    "14005e45fddffc0007e5e518b4f5425d95211e4900f0cc866e67f1860496fa42"
+  ],
+  "http8/xss.zip": [
+    "https://www.kaggle.com/api/v1/datasets/download/syedsaqlainhussain/cross-site-scripting-xss-dataset-for-deep-learning",
+    "7e97cd8728df5360a07c6022a1db8308a0c1036c5971558c537dea27ca603c6a"
+  ],
+  "http9/ai.parquet": [
+    "https://huggingface.co/datasets/notesbymuneeb/ai-waf-dataset/resolve/1b4d732b3c227fe2345240cbb7e6c30e936ed81b/data/train-00000-of-00001.parquet",
+    "78a2aca0816824b42cfc1083d863427d10577087ac0283186c366cadbf1e6fcf"
+  ],
+  "http9/fwaf.zip": [
+    "https://www.kaggle.com/api/v1/datasets/download/evg3n1j/fwaf-dataset",
+    "2d825ab4e3bdb9e58d34ceaac90d079863d7e329a8c6e91d8fd1bfa74fdd0bf9"
+  ],
+  "datasets/c18web.csv": [
+    "https://huggingface.co/datasets/c01dsnap/CIC-IDS2018/resolve/236baa10495af451de38485123a90f60e7632bbd/Thursday-01-03-2018_TrafficForML_CICFlowMeter.csv",
+    "b0534c5d7d8b41e03df71c6966c995d116a8ed28e61f377c8b14cdf5d28f4edf"
+  ],
+  "datasets/infil28.csv": [
+    "https://huggingface.co/datasets/c01dsnap/CIC-IDS2018/resolve/236baa10495af451de38485123a90f60e7632bbd/Wednesday-28-02-2018_TrafficForML_CICFlowMeter.csv",
+    "f15e2a12304446058a0186c8ad67de2bd15735a9ba5c70c9a1f4c4242ab06771"
+  ]
+}

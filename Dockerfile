@@ -19,6 +19,7 @@ COPY requirements.txt .
 RUN python -m venv "$VIRTUAL_ENV" && python -m pip install --no-cache-dir -r requirements.txt
 COPY --chown=sentinel:sentinel api.py db.py detector.py worker.py benchmark.py migrate.py backup_common.py retention.py windows_events.py windows_diagnostics.py alembic.ini ./
 COPY --chown=sentinel:sentinel migrations ./migrations
+COPY request_model.py detection_input.py request9.json infiltration9.json ./
 COPY --chown=sentinel:sentinel benchmark.json flow.jobli[b] ./
 COPY --chown=sentinel:sentinel --from=ui /ui/dist dist
 CMD ["uvicorn","api:app","--host","0.0.0.0","--port","8000","--no-server-header"]

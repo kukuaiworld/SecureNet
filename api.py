@@ -582,7 +582,7 @@ if hosted:
 async def protect(request: Request, call_next):
     path = request.url.path
     origin = request.headers.get("origin", "").strip()
-    is_m2m = path == "/api/events" and request.method == "POST"
+    is_m2m = path in ("/api/events", "/api/http/score") and request.method == "POST"
     if request.method == "OPTIONS" and path.startswith("/api/"):
         if origin and origin in TRUSTED_ORIGINS:
             resp = Response(status_code=204)
@@ -920,7 +920,17 @@ class Event(BaseModel):
     authorized: bool = True
     sensitive: bool = False
 
-def enqueue(c, data, source, enforce_backpressure=False):
+def stored_context(context):
+    # Detector output is server-owned. External Context still forbids this field.
+    raw = dict(context or {})
+    result = raw.pop("detection", None)
+    normalized = Context.model_validate(raw).model_dump()
+    if result is not None:
+        normalized["detection"] = result
+    return normalized
+
+
+def enqueue(c, data, source, enforce_backpressure=False, *, detection=None):
     if data.context.flow_features:
         from pathlib import Path
         if hosted or not Path("flow.joblib").exists():
@@ -934,13 +944,15 @@ def enqueue(c, data, source, enforce_backpressure=False):
     if data.ts.timestamp() > now()+60:
         raise HTTPException(422, "Time too far in future")
     values = data.model_dump()
+    if detection is not None:
+        values["context"]["detection"] = detection
     values.update(source=source, ts=data.ts.timestamp(), ip=str(data.ip), actor=data.actor.lower(),
                   authorized=int(data.authorized), sensitive=int(data.sensitive))
     if enforce_backpressure:
         existing = c.execute(select(events).where(events.c.source == source,
                                                    events.c.external == data.external)).first()
         if existing:
-            if any((Context.model_validate(existing.context or {}).model_dump() if k=="context"
+            if any((stored_context(existing.context) if k=="context"
                     else getattr(existing,k)) != v for k,v in values.items()):
                 raise HTTPException(409, "Event ID reused with different data")
             return {"id": existing.id, "duplicate": True}
@@ -957,7 +969,7 @@ def enqueue(c, data, source, enforce_backpressure=False):
                                                    events.c.external == data.external)).first()
         if not existing:
             raise
-        if any((Context.model_validate(existing.context or {}).model_dump() if k=="context"
+        if any((stored_context(existing.context) if k=="context"
                 else getattr(existing,k)) != v for k,v in values.items()):
             raise HTTPException(409, "Event ID reused with different data")
         return {"id": existing.id, "duplicate": True}
@@ -1281,20 +1293,39 @@ def list_devices(request: Request, who=Depends(user)):
         payload["permission_guidance"] = guidance_out
     return payload
 
+@app.post("/api/http/score")
+async def http_score(request: Request, x_source_key: str = Header(""), _=Depends(source_auth)):
+    from detection_input import inspect_async
+    path = "/api/http/score"
+    ref = f"{_anon_ref('source',x_source_key)}:{client_ip(request)}"
+    consume_limit("events",ref,RATE_EVENTS_LIMIT,RATE_EVENTS_WINDOW,path,ref)
+    payload = await read_json_limited(request, MAX_BODY_BYTES_EVENT, path, ref)
+    return await inspect_async(payload)
+
+
 @app.post("/api/events", status_code=202)
 async def ingest(request: Request, x_source_key: str = Header(""), _=Depends(source_auth)):
     ip = client_ip(request)
     src_ref = _anon_ref("source", x_source_key)
     consume_limit("events", f"{src_ref}:{ip}", RATE_EVENTS_LIMIT, RATE_EVENTS_WINDOW, "/api/events", f"{src_ref}:{ip}")
     payload = await read_json_limited(request, MAX_BODY_BYTES_EVENT, "/api/events", f"{src_ref}:{ip}")
+    sample = payload.pop("sample", None) if isinstance(payload, dict) else None
     try:
         data = Event.model_validate(payload)
     except ValidationError as exc:
         raise RequestValidationError(exc.errors())
+    detection = None
+    if sample is not None:
+        from detection_input import inspect_async
+        if data.context.client=="sentinel-windows" or data.kind not in ("access", "flow"):
+            raise HTTPException(422, "Samples require gateway access or flow events")
+        detection = await inspect_async(sample)
+        if (data.kind=="flow") != (detection["model"]=="infiltration9"):
+            raise HTTPException(422, "Sample does not match event kind")
     try:
         with engine.begin() as c:
             return enqueue(c, data, "windows" if data.context.client=="sentinel-windows" else "gateway",
-                           enforce_backpressure=True)
+                           enforce_backpressure=True, detection=detection)
     except HTTPException as exc:
         if exc.status_code == 503 and exc.detail == "Queue temporarily full":
             _log_rejection("/api/events", "backpressure", f"{src_ref}:{ip}", "queue_full", 10)
