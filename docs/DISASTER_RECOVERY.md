@@ -42,7 +42,7 @@
 $env:BACKUP_DIRECTORY = 'E:\SentinelBackups'
 $env:BACKUP_ENCRYPTION_KEY = '<64-hex-key>'
 
-.\.venv\Scripts\python.exe restore.py <backup_id> `
+.\.venv\Scripts\python.exe backend/restore.py <backup_id> `
   --dest E:\SentinelRecovery\recovered.sqlite `
   --model-dest E:\SentinelRecovery\models `
   --sanitize-sessions `
@@ -55,7 +55,7 @@ $env:BACKUP_ENCRYPTION_KEY = '<64-hex-key>'
 ```powershell
 # 1. Create a fresh EMPTY database and re-apply cluster roles (sentinel_migrate, sentinel_app, sentinel_backup)
 # 2. Run isolated restore (credentials passed via temporary 0600 PGPASSFILE, never argv)
-.\.venv\Scripts\python.exe restore.py <backup_id> `
+.\.venv\Scripts\python.exe backend/restore.py <backup_id> `
   --dest "postgresql+psycopg://sentinel_migrate:<pw>@127.0.0.1:15432/ids_recovery" `
   --sanitize-sessions `
   --record-status `
@@ -63,8 +63,8 @@ $env:BACKUP_ENCRYPTION_KEY = '<64-hex-key>'
 ```
 
 After restoring a PostgreSQL logical dump into a fresh cluster:
-- Re-create `sentinel_migrate`, `sentinel_app`, and `sentinel_backup` roles and grants (see [`db-init/01-least-privilege.sh`](../db-init/01-least-privilege.sh)).
-- Re-run `python migrate.py validate` using `MIGRATE_DB_USER` (and `python migrate.py upgrade` if recovering a legacy backup behind head).
+- Re-create `sentinel_migrate`, `sentinel_app`, and `sentinel_backup` roles and grants (see [`backend/db-init/01-least-privilege.sh`](../backend/db-init/01-least-privilege.sh)).
+- Re-run `python backend/migrate.py validate` using `MIGRATE_DB_USER` (and `python backend/migrate.py upgrade` if recovering a legacy backup behind head).
 - Re-apply `REVOKE ALL ON TABLE alembic_version FROM sentinel_app; GRANT SELECT ON TABLE alembic_version TO sentinel_app;` (automatically enforced by `migrate.py upgrade`).
 
 ---
@@ -93,4 +93,4 @@ After restoring a PostgreSQL logical dump into a fresh cluster:
 | `EncryptionError: key ID mismatch` | Wrong encryption key supplied; check `encryption_key_id` in `manifest.json` |
 | `ConfigError: Refusing to overwrite active DATABASE_URL` | Choose a new isolated path or empty DB URL |
 | `IntegrityError: Backup missing expected files` / `checksum mismatch` | Archive is corrupted or incomplete; select an older verified backup |
-| `Backup contains a legacy pre-Alembic schema` | Restore succeeded; run `python migrate.py upgrade` against the **isolated copy** before starting `api`/`worker` |
+| `Backup contains a legacy pre-Alembic schema` | Restore succeeded; run `python backend/migrate.py upgrade` against the **isolated copy** before starting `api`/`worker` |

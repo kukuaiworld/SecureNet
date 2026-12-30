@@ -224,7 +224,7 @@ def test_mocked_postgresql_restore_command_and_non_empty_rejection(tmp_path: Pat
 def test_restore_cli_requires_explicit_dest():
     proc = subprocess.run(
         [sys.executable, "-B", "restore.py", "bk-sqlite-20261229T000000Z-12345678"],
-        cwd=str(ROOT),
+        cwd=str(Path(__file__).resolve().parent),
         capture_output=True,
         text=True,
         timeout=15,

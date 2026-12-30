@@ -43,7 +43,7 @@ services:
       BACKUP_DB_PASSWORD: ${BACKUP_DB_PASSWORD:-}
     volumes:
       - data:/var/lib/postgresql/data
-      - ./db-init/01-least-privilege.sh:/docker-entrypoint-initdb.d/01-least-privilege.sh:ro
+      - ./backend/db-init/01-least-privilege.sh:/docker-entrypoint-initdb.d/01-least-privilege.sh:ro
     networks: [internal]
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "ids", "-d", "ids"]

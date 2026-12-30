@@ -199,7 +199,7 @@ def test_path_safety_redaction_and_public_status_no_leaks(tmp_path: Path):
 
 def test_api_storage_endpoint_rbac_and_no_dangerous_routes():
     # Static route contract verification (runs even if WDAC blocks sklearn import in local .venv)
-    src = (ROOT / "api.py").read_text(encoding="utf-8")
+    src = (ROOT / "backend" / "api.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
     storage_fn = None
     routes = []
@@ -267,5 +267,5 @@ with TestClient(api.app, base_url="http://127.0.0.1:8000") as client:
             assert data["retention"]["dry_run_only"] is True
         client.post("/api/logout", headers={"X-CSRF-Token": tok, "Origin": "http://127.0.0.1:8000"})
 """
-        proc = subprocess.run([sys.executable, "-B", "-c", script], cwd=str(ROOT), env=env, capture_output=True, text=True, timeout=60)
+        proc = subprocess.run([sys.executable, "-B", "-c", script], cwd=str(ROOT / "backend"), env=env, capture_output=True, text=True, timeout=60)
         assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

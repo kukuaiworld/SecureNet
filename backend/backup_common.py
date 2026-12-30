@@ -42,7 +42,8 @@ STATUS_FILENAME = ".backup-status.json"
 BACKUP_LOCK_FILENAME = ".backup.lock"
 RETENTION_LOCK_FILENAME = ".retention.lock"
 SCHEDULER_LOCK_FILENAME = ".scheduler.lock"
-ROOT = Path(__file__).resolve().parent
+CODE_ROOT = Path(__file__).resolve().parent
+ROOT = CODE_ROOT.parent if CODE_ROOT.name == "backend" else CODE_ROOT
 
 EXPECTED_TABLES: frozenset[str] = frozenset({
     "events",
@@ -146,6 +147,7 @@ _FORBIDDEN_DB_NAMES: frozenset[str] = frozenset({
 })
 _FORBIDDEN_DIR_NAMES: frozenset[str] = frozenset({
     ".git",
+    "backend",
     "web",
     "dist",
     "migrations",
@@ -460,7 +462,7 @@ def ensure_free_space(directory: Path, required_mb: float) -> float:
 
 
 def known_migration_revisions() -> set[str]:
-    versions_dir = ROOT / "migrations" / "versions"
+    versions_dir = CODE_ROOT / "migrations" / "versions"
     revs: set[str] = set()
     if not versions_dir.is_dir():
         return revs
@@ -473,7 +475,7 @@ def known_migration_revisions() -> set[str]:
 
 
 def get_expected_head_revision() -> str:
-    versions_dir = ROOT / "migrations" / "versions"
+    versions_dir = CODE_ROOT / "migrations" / "versions"
     if not versions_dir.is_dir():
         return "0002_indexes"
     rev_re = re.compile(r'^revision\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)

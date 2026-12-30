@@ -28,7 +28,7 @@ On CIC-IDS2018 development blocks, replaying the union of archived v6 alerts and
 
 Use Python 3.12 with project requirements, xgboost 3.0.5 and pyarrow 20.0.0 for training. Runtime uses JSON trees without additional dependencies. See ml9/sources.json for archive paths and SHA-256 fingerprints. SecureAI-SE HTTP Attack Requests (CC BY 4.0) uses modified CSIC envelopes. Contributions here include normalization, feature extraction and training. Other inputs include CSIC 2010, HTTPParams, the SQL and XSS datasets by Syed Saqlain Hussain, Fwaf queries, notesbymuneeb AI WAF and CIC-IDS2018. Review data licenses before redistribution. No raw records are included.
 
-Run from the repository root in a training checkout. Training replaces candidate JSON files. Use a directory DATA with the subpaths listed in the manifest. The optional archived v6 baseline arrays are local diagnostics and are not required for specialist training.
+Run training from the backend directory in a training checkout. Training replaces candidate JSON files. Use a directory DATA with the subpaths listed in the manifest. The optional archived v6 baseline arrays are local diagnostics and are not required for specialist training.
 
     python -m ml9.http_train DATA
     python -m ml9.http_train DATA --test
@@ -36,4 +36,4 @@ Run from the repository root in a training checkout. Training replaces candidate
     python -m ml9.infiltration_train DATA
     python -m pytest -q test_detection9.py
 
-For a local Windows soak install psutil and run python windows_soak.py --seconds 3600. Results are aggregate counters in models/windows-soak.json. No addresses or raw network traffic are persisted. This tests device scoring stability, not detection accuracy, delivery or uptime of a remote deployment.
+For a local Windows soak install psutil and from the repository root run python backend/windows_soak.py --seconds 3600. Results are aggregate counters in models/windows-soak.json. No addresses or raw network traffic are persisted. This tests device scoring stability, not detection accuracy, delivery or uptime of a remote deployment.

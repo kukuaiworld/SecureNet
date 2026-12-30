@@ -103,7 +103,7 @@ def main():
         flows_per_second=int(len(z)/elapsed),threshold=threshold,known=report,
         importance=dict(zip(FIELDS,importance.importances_mean)),
         checksums={a.name:hashlib.sha256(a.read_bytes()).hexdigest() for a in Path('.').glob('UNSW_NB15_*-set.csv')})
-    Path('benchmark.json').write_text(json.dumps(result,indent=2))
+    Path(__file__).with_name('benchmark.json').write_text(json.dumps(result,indent=2))
     import joblib
     joblib.dump(bundle,'flow.joblib',compress=3)
     print({k:v for k,v in result.items() if not isinstance(v,dict)})

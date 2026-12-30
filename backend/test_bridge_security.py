@@ -657,7 +657,7 @@ def test_ed25519_receipts_trust_boundaries_pinning_rotation_and_backend_e2e():
 
 
 def test_frontend_bridge_lna_and_no_insecure_storage():
-    src = (ROOT / "web" / "app.jsx").read_text(encoding="utf-8")
+    src = (ROOT.parent / "web" / "app.jsx").read_text(encoding="utf-8")
     assert "local-network-access" in src
     assert "Local Network Access" in src
     assert "localStorage" not in src

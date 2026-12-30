@@ -15,12 +15,12 @@ RUN useradd -m sentinel && mkdir models backups && chown sentinel models backups
 ENV VIRTUAL_ENV=/home/sentinel/venv
 ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 USER sentinel
-COPY requirements.txt .
+COPY backend/requirements.txt .
 RUN python -m venv "$VIRTUAL_ENV" && python -m pip install --no-cache-dir -r requirements.txt
-COPY --chown=sentinel:sentinel api.py db.py detector.py worker.py benchmark.py migrate.py backup_common.py retention.py windows_events.py windows_diagnostics.py alembic.ini ./
-COPY --chown=sentinel:sentinel migrations ./migrations
-COPY request_model.py detection_input.py request9.json infiltration9.json ./
-COPY --chown=sentinel:sentinel benchmark.json flow.jobli[b] ./
+COPY --chown=sentinel:sentinel backend/api.py backend/db.py backend/detector.py backend/worker.py backend/benchmark.py backend/migrate.py backend/backup_common.py backend/retention.py backend/windows_events.py backend/windows_diagnostics.py backend/alembic.ini ./
+COPY --chown=sentinel:sentinel backend/migrations ./migrations
+COPY backend/request_model.py backend/detection_input.py backend/request9.json backend/infiltration9.json ./
+COPY --chown=sentinel:sentinel backend/benchmark.json flow.jobli[b] ./
 COPY --chown=sentinel:sentinel --from=ui /ui/dist dist
 CMD ["uvicorn","api:app","--host","0.0.0.0","--port","8000","--no-server-header"]
 
@@ -31,8 +31,8 @@ RUN useradd -m sentinel && mkdir backups models && chown sentinel backups models
 ENV VIRTUAL_ENV=/home/sentinel/venv
 ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 USER sentinel
-COPY requirements.txt .
+COPY backend/requirements.txt .
 RUN python -m venv "$VIRTUAL_ENV" && python -m pip install --no-cache-dir -r requirements.txt
-COPY --chown=sentinel:sentinel backup_common.py verify_backup.py backup.py restore.py retention.py backup_scheduler.py alembic.ini ./
-COPY --chown=sentinel:sentinel migrations ./migrations
+COPY --chown=sentinel:sentinel backend/backup_common.py backend/verify_backup.py backend/backup.py backend/restore.py backend/retention.py backend/backup_scheduler.py backend/alembic.ini ./
+COPY --chown=sentinel:sentinel backend/migrations ./migrations
 CMD ["python","backup_scheduler.py"]

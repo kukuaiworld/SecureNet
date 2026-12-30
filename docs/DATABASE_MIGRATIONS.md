@@ -19,7 +19,7 @@ Schema evolution is managed exclusively through version-controlled Alembic migra
 
 ## 2. Supported Schema Scenarios
 
-| Scenario | Behavior of `python migrate.py upgrade` |
+| Scenario | Behavior of `python backend/migrate.py upgrade` |
 | --- | --- |
 | **A. Fresh empty database** | Runs `command.upgrade(cfg, "head")` creating `0001_baseline` → `0002_indexes` (15 app tables + `alembic_version`). |
 | **B. Existing unversioned 15-table database** | Validates required tables, columns, and PKs; preserves all existing rows, event IDs, timestamps, labels, audit history, devices, and `model_bytes`; stamps `0001_baseline`; upgrades to `0002_indexes`. |
@@ -34,29 +34,29 @@ Always set `DATABASE_URL` in the environment (credentials are never printed in o
 
 ```powershell
 # Inspect current revision, head revision, pending count, and up-to-date status
-.\.venv\Scripts\python.exe migrate.py status
+.\.venv\Scripts\python.exe backend/migrate.py status
 
 # Print current revision (or <none>)
-.\.venv\Scripts\python.exe migrate.py current
+.\.venv\Scripts\python.exe backend/migrate.py current
 
 # Exit 0 if up to date, exit 2 if pending migrations exist
-.\.venv\Scripts\python.exe migrate.py pending
+.\.venv\Scripts\python.exe backend/migrate.py pending
 
 # Print migration revision graph
-.\.venv\Scripts\python.exe migrate.py history
+.\.venv\Scripts\python.exe backend/migrate.py history
 
 # Safely adopt (if supported pre-Alembic) and upgrade to head
-.\.venv\Scripts\python.exe migrate.py upgrade
+.\.venv\Scripts\python.exe backend/migrate.py upgrade
 
 # Verify tables, columns, PKs, critical UQs, and revision == head
-.\.venv\Scripts\python.exe migrate.py validate
+.\.venv\Scripts\python.exe backend/migrate.py validate
 ```
 
 ---
 
 ## 4. Three-Role PostgreSQL Permission Separation
 
-`db-init/01-least-privilege.sh` and `compose.yaml` separate database duties into three roles (when `MIGRATE_DB_USER`/`MIGRATE_DB_PASSWORD` and `APP_DB_USER`/`APP_DB_PASSWORD` are configured):
+`backend/db-init/01-least-privilege.sh` and `compose.yaml` separate database duties into three roles (when `MIGRATE_DB_USER`/`MIGRATE_DB_PASSWORD` and `APP_DB_USER`/`APP_DB_PASSWORD` are configured):
 
 | Role | Superuser / CreateDB / CreateRole | `public` Schema `CREATE` | Application Tables | `alembic_version` | Used By |
 | --- | --- | --- | --- | --- | --- |
@@ -84,7 +84,7 @@ Always set `DATABASE_URL` in the environment (credentials are never printed in o
 - Both `api` and `worker` fail fast at startup via `migrate.validate_schema(conn, require_head=True)` if the schema is missing or behind head.
 
 ### Hosted PostgreSQL (Vercel / Neon)
-- Run `python migrate.py upgrade` once as a pre-deploy step using the dedicated **migration role** (`DATABASE_URL` with `sslmode=verify-full`).
+- Run `python backend/migrate.py upgrade` once as a pre-deploy step using the dedicated **migration role** (`DATABASE_URL` with `sslmode=verify-full`).
 - Set `AUTO_MIGRATE=0` and the **runtime role** `DATABASE_URL` (DML-only + `SELECT` on `alembic_version`) on both the web container and worker daemon.
 - `Dockerfile.vercel`, `Dockerfile.worker`, and their `.dockerignore` files include `migrate.py`, `alembic.ini`, and `migrations/**`.
 
@@ -96,7 +96,7 @@ Always set `DATABASE_URL` in the environment (credentials are never printed in o
    - SQLite: stop writer (`.\start-local.ps1 -Stop` or stop process) and copy `sentinel.db` (or use `sqlite3.Connection.backup()`), record SHA-256 and per-table `COUNT(*)`.
    - PostgreSQL: `pg_dump --format=custom --no-owner` stored outside the repository.
 2. **Test on isolated copy first:** run `migrate.py upgrade` and `migrate.py validate` against the restored copy and confirm identical row counts and `model_bytes` SHA-256.
-3. **Failure handling:** Alembic DDL runs in a transaction on PostgreSQL (and batch mode on SQLite); a failed upgrade leaves `alembic_version` at the prior revision (`0001_baseline`). Resolve the root cause and re-run `python migrate.py upgrade`.
+3. **Failure handling:** Alembic DDL runs in a transaction on PostgreSQL (and batch mode on SQLite); a failed upgrade leaves `alembic_version` at the prior revision (`0001_baseline`). Resolve the root cause and re-run `python backend/migrate.py upgrade`.
 4. **Rollback:** `0002_indexes` supports explicit manual rollback via Alembic (`alembic downgrade 0001_baseline`) which drops the 9 new indexes and restores `ix_events_session`. `0001_baseline` blocks automatic destructive downgrade; restore from your verified backup if reverting below baseline.
 
 ---
@@ -110,7 +110,7 @@ Always set `DATABASE_URL` in the environment (credentials are never printed in o
 
 ## 8. Troubleshooting & Known Limitations
 
-- **`SchemaValidationError: Database schema revision '...' does not match expected head '0002_indexes'`**: run `python migrate.py upgrade` using the migration role before starting `api`/`worker` (`AUTO_MIGRATE=0`).
+- **`SchemaValidationError: Database schema revision '...' does not match expected head '0002_indexes'`**: run `python backend/migrate.py upgrade` using the migration role before starting `api`/`worker` (`AUTO_MIGRATE=0`).
 - **`SchemaValidationError: Missing core tables [...]`**: database is partially initialized or belongs to another application; verify `DATABASE_URL` points to the Sentinel IDS database.
 - **Pre-existing `sentinel_db` volumes created without `MIGRATE_DB_USER`/`APP_DB_USER`**: Docker's `/docker-entrypoint-initdb.d/` runs only on an empty data volume. Existing volumes require creating the roles and transferring table ownership once as a superuser before switching Compose env vars.
 - **Remote hosted PostgreSQL migrations**: not tested live in Task 04B; all PostgreSQL migration and permission checks ran against local Docker `postgres:17-alpine` (`17.12`).

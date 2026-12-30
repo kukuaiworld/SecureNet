@@ -32,7 +32,7 @@ project before opening traffic. Ordinary preview deployments do not run daemons.
   a publicly trusted TLS certificate, and **separate migration and runtime roles**
   (neither superuser):
   - **Migration role (pre-deploy only):** grant `CONNECT`, schema `USAGE` and `CREATE`,
-    and ownership of application tables and `alembic_version`. Run `python migrate.py upgrade`
+    and ownership of application tables and `alembic_version`. Run `python backend/migrate.py upgrade`
     once before rolling out new web/worker containers (see `docs/DATABASE_MIGRATIONS.md`).
   - **Runtime role (web container + worker daemon):** grant `CONNECT`, schema `USAGE`
     (no `CREATE`), `SELECT, INSERT, UPDATE, DELETE` on application tables, and `SELECT`
@@ -60,7 +60,7 @@ project before opening traffic. Ordinary preview deployments do not run daemons.
 - **Backups & retention on serverless deployments:** Vercel containers have no
   persistent local storage; do not set `BACKUP_DIRECTORY` on Vercel. Enable
   managed PostgreSQL automated backups and PITR, and schedule external
-  encrypted logical dumps (`python backup.py create` with `BACKUP_PG_URL` using
+  encrypted logical dumps (`python backend/backup.py create` with `BACKUP_PG_URL` using
   a read-only `sslmode=verify-full` role and `BACKUP_ENCRYPTION_REQUIRED=1`) from
   an off-platform runner into encrypted object storage with separate key custody.
   See `docs/BACKUP_RECOVERY.md`, `docs/DATA_RETENTION.md`, and
@@ -104,8 +104,8 @@ Local Compose and local.py keep filesystem model storage. Run the synthetic
 test suite with hosted flags unset in separate processes using the existing
 environment, from the project root.
 
-    python -B -m pytest -q -p no:cacheprovider test_system.py
-    python -B check_hosted.py
+    python -B -m pytest -q -p no:cacheprovider backend/test_system.py
+    python -B backend/check_hosted.py
 
 The second command substitutes in-memory SQLite for the network connection.
 Local Docker Compose PostgreSQL `17.12` concurrency, least-privilege roles,
