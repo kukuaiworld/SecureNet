@@ -1112,15 +1112,17 @@ def _load_device_telemetry_with_fallback(c, dev_row):
     collected_cnt = cached.get("collected_events")
     host_tel = cached.get("host_telemetry")
     if not ch_status or last_coll is None or collected_cnt is None or host_tel is None:
-        snap = c.execute(
+        snaps = c.execute(
             select(events.c.context, events.c.ts)
             .where(events.c.source == "windows", events.c.kind == "snapshot", events.c.actor == f"host.{dev_id}")
             .order_by(events.c.ts.desc())
-            .limit(1)
-        ).first()
-        if snap and isinstance(snap.context, dict):
+            .limit(20)
+        ).all()
+        for snap in snaps:
+            if not isinstance(snap.context, dict):
+                continue
             sctx = snap.context
-            if not ch_status and isinstance(sctx.get("channel_status"), dict):
+            if not ch_status and isinstance(sctx.get("channel_status"), dict) and sctx["channel_status"]:
                 ch_status = {
                     str(k).lower(): str(v).upper()
                     for k, v in sctx["channel_status"].items()
@@ -1135,6 +1137,8 @@ def _load_device_telemetry_with_fallback(c, dev_row):
                 collected_cnt = int(sctx["collected_events"])
             if host_tel is None and isinstance(sctx.get("host_telemetry"), dict):
                 host_tel = sctx["host_telemetry"]
+            if ch_status and last_coll is not None and collected_cnt is not None and host_tel is not None:
+                break
     sec_bool = cached.get("security_log", bool(dev_row["security_log"]))
     dfd_bool = cached.get("defender_log", bool(dev_row["defender_log"]))
     if "security" not in ch_status and sec_bool:

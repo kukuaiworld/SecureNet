@@ -90,6 +90,7 @@ class ProcessMonitor:
         self.short_lived_seconds = max(1.0, float(short_lived_seconds))
         self.max_tracked = max(32, min(10000, int(max_tracked)))
         self._known: dict[tuple[int, int], dict] = {}
+        self._proc_cache: dict[tuple[int, int], object] = {}
         self._last_total_threads: int | None = None
         self._initialized = False
         self._last_boot_time: float | None = None
@@ -125,69 +126,131 @@ class ProcessMonitor:
         missing_parent_count = 0
         errors: list[str] = []
 
-        # Pass 1: enumerate safe attributes only (never cmdline/environ/memory maps)
+        # Reuse cached Process handles with oneshot() for significantly lower Windows syscall overhead.
         try:
-            iterator = self.psutil.process_iter(
-                attrs=["pid", "ppid", "name", "create_time", "num_threads", "memory_info", "cpu_percent"]
-            )
+            pids = self.psutil.pids() if hasattr(self.psutil, "pids") else None
         except Exception:
-            return {
-                "status": STATUS_ERROR,
-                "active_count": None,
-                "new_count": None,
-                "terminated_count": None,
-                "short_lived_count": None,
-                "total_threads": None,
-                "thread_delta": None,
-                "categories": {},
-                "category_cpu_percent": {},
-                "category_memory_bytes": {},
-                "parent_child_summary": {},
-                "avg_lifetime_seconds": None,
-                "access_denied_count": 0,
-                "vanished_count": 0,
-                "restarted": restarted,
-                "errors": ["process_iter:failed"],
-            }
+            pids = None
 
         pid_to_cat: dict[int, str] = {}
-        for proc in iterator:
-            if len(current) >= self.max_tracked:
-                break
+        new_proc_cache: dict[tuple[int, int], object] = {}
+        if pids is not None and hasattr(self.psutil, "Process"):
+            pid_cache_by_pid = {k[0]: (k, v) for k, v in self._proc_cache.items()}
+            iterable = pids[: self.max_tracked]
+            for pid in iterable:
+                if len(current) >= self.max_tracked:
+                    break
+                try:
+                    cached_entry = pid_cache_by_pid.get(int(pid))
+                    proc = cached_entry[1] if cached_entry is not None else self.psutil.Process(int(pid))
+                    cm = proc.oneshot() if hasattr(proc, "oneshot") else None
+                    if cm is not None:
+                        cm.__enter__()
+                    try:
+                        ct_raw = proc.create_time()
+                        ct_key = int(round(float(ct_raw) * 1000)) if ct_raw is not None else 0
+                        key = (int(pid), ct_key)
+                        if cached_entry is not None and cached_entry[0] != key:
+                            # PID reused — instantiate fresh handle so cpu_percent baseline resets cleanly
+                            proc = self.psutil.Process(int(pid))
+                            if hasattr(proc, "oneshot"):
+                                if cm is not None:
+                                    cm.__exit__(None, None, None)
+                                cm = proc.oneshot()
+                                cm.__enter__()
+                        name = proc.name()
+                        ppid = proc.ppid()
+                        threads = proc.num_threads()
+                        mem_info = proc.memory_info()
+                        cpu_val = proc.cpu_percent(interval=None)
+                    finally:
+                        if cm is not None:
+                            cm.__exit__(None, None, None)
+                    cat = classify_process_name(name)
+                    rss = int(getattr(mem_info, "rss", 0) or 0) if mem_info is not None else 0
+                    cpu_f = float(cpu_val) if isinstance(cpu_val, (int, float)) and not isinstance(cpu_val, bool) and math.isfinite(cpu_val) and cpu_val >= 0 else 0.0
+                    new_proc_cache[key] = proc
+                    current[key] = {
+                        "pid": int(pid),
+                        "ppid": int(ppid) if isinstance(ppid, int) else None,
+                        "cat": cat,
+                        "seen_ts": self._known[key]["seen_ts"] if key in self._known else now_ts,
+                        "create_ts": float(ct_raw) if ct_raw is not None else now_ts,
+                    }
+                    pid_to_cat[int(pid)] = cat
+                    category_counts[cat] = category_counts.get(cat, 0) + 1
+                    category_cpu[cat] = round(category_cpu.get(cat, 0.0) + cpu_f, 2)
+                    category_mem[cat] = category_mem.get(cat, 0) + max(0, rss)
+                    if isinstance(threads, int) and threads > 0:
+                        total_threads += threads
+                except getattr(self.psutil, "AccessDenied", PermissionError):
+                    access_denied_count += 1
+                except getattr(self.psutil, "NoSuchProcess", LookupError):
+                    vanished_count += 1
+                except Exception:
+                    vanished_count += 1
+            self._proc_cache = new_proc_cache
+        else:
+            # Fallback for fake psutil implementations exposing only process_iter()
             try:
-                info = proc.info
-                pid = int(info["pid"])
-                ct_raw = info.get("create_time")
-                # Round create_time to milliseconds for stable (pid, create_time) key
-                ct_key = int(round(float(ct_raw) * 1000)) if ct_raw is not None else 0
-                key = (pid, ct_key)
-                cat = classify_process_name(info.get("name"))
-                ppid = info.get("ppid")
-                threads = info.get("num_threads")
-                mem_info = info.get("memory_info")
-                rss = int(getattr(mem_info, "rss", 0) or 0) if mem_info is not None else 0
-                cpu_val = info.get("cpu_percent")
-                cpu_f = float(cpu_val) if isinstance(cpu_val, (int, float)) and not isinstance(cpu_val, bool) and math.isfinite(cpu_val) and cpu_val >= 0 else 0.0
-
-                current[key] = {
-                    "pid": pid,
-                    "ppid": int(ppid) if isinstance(ppid, int) else None,
-                    "cat": cat,
-                    "seen_ts": self._known[key]["seen_ts"] if key in self._known else now_ts,
-                    "create_ts": float(ct_raw) if ct_raw is not None else now_ts,
-                }
-                pid_to_cat[pid] = cat
-                category_counts[cat] = category_counts.get(cat, 0) + 1
-                category_cpu[cat] = round(category_cpu.get(cat, 0.0) + cpu_f, 2)
-                category_mem[cat] = category_mem.get(cat, 0) + max(0, rss)
-                if isinstance(threads, int) and threads > 0:
-                    total_threads += threads
-            except getattr(self.psutil, "AccessDenied", PermissionError):
-                access_denied_count += 1
-            except getattr(self.psutil, "NoSuchProcess", LookupError):
-                vanished_count += 1
+                iterator = self.psutil.process_iter(
+                    attrs=["pid", "ppid", "name", "create_time", "num_threads", "memory_info", "cpu_percent"]
+                )
             except Exception:
-                vanished_count += 1
+                return {
+                    "status": STATUS_ERROR,
+                    "active_count": None,
+                    "new_count": None,
+                    "terminated_count": None,
+                    "short_lived_count": None,
+                    "total_threads": None,
+                    "thread_delta": None,
+                    "categories": {},
+                    "category_cpu_percent": {},
+                    "category_memory_bytes": {},
+                    "parent_child_summary": {},
+                    "avg_lifetime_seconds": None,
+                    "access_denied_count": 0,
+                    "vanished_count": 0,
+                    "restarted": restarted,
+                    "errors": ["process_iter:failed"],
+                }
+            for proc in iterator:
+                if len(current) >= self.max_tracked:
+                    break
+                try:
+                    info = proc.info
+                    pid = int(info["pid"])
+                    ct_raw = info.get("create_time")
+                    ct_key = int(round(float(ct_raw) * 1000)) if ct_raw is not None else 0
+                    key = (pid, ct_key)
+                    cat = classify_process_name(info.get("name"))
+                    ppid = info.get("ppid")
+                    threads = info.get("num_threads")
+                    mem_info = info.get("memory_info")
+                    rss = int(getattr(mem_info, "rss", 0) or 0) if mem_info is not None else 0
+                    cpu_val = info.get("cpu_percent")
+                    cpu_f = float(cpu_val) if isinstance(cpu_val, (int, float)) and not isinstance(cpu_val, bool) and math.isfinite(cpu_val) and cpu_val >= 0 else 0.0
+
+                    current[key] = {
+                        "pid": pid,
+                        "ppid": int(ppid) if isinstance(ppid, int) else None,
+                        "cat": cat,
+                        "seen_ts": self._known[key]["seen_ts"] if key in self._known else now_ts,
+                        "create_ts": float(ct_raw) if ct_raw is not None else now_ts,
+                    }
+                    pid_to_cat[pid] = cat
+                    category_counts[cat] = category_counts.get(cat, 0) + 1
+                    category_cpu[cat] = round(category_cpu.get(cat, 0.0) + cpu_f, 2)
+                    category_mem[cat] = category_mem.get(cat, 0) + max(0, rss)
+                    if isinstance(threads, int) and threads > 0:
+                        total_threads += threads
+                except getattr(self.psutil, "AccessDenied", PermissionError):
+                    access_denied_count += 1
+                except getattr(self.psutil, "NoSuchProcess", LookupError):
+                    vanished_count += 1
+                except Exception:
+                    vanished_count += 1
 
         # Build coarse parent-child category summary (bounded to top 12)
         for entry in current.values():

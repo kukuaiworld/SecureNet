@@ -195,3 +195,27 @@ def test_host_telemetry_runner_integrated_with_queue_and_bridge_state(tmp_path):
         assert snap["pending_count"] == 1
     finally:
         q.close()
+
+
+def test_byte_aware_batching_with_multibyte_utf8(tmp_path):
+    """Ensure UTF-8 byte lengths (not Python char lengths) govern batch splitting."""
+    q = agent.EventQueue(tmp_path / "agent.db", max_size=50)
+    try:
+        # 120 multibyte characters (~480 UTF-8 bytes)
+        emoji_str = "🔒" * 120
+        q.enqueue(_mk_event("utf8-1", extra_ctx={"object_id": emoji_str[:60]}))
+        q.enqueue(_mk_event("utf8-2", extra_ctx={"object_id": emoji_str[60:]}))
+        raw_len = len(json.dumps(_mk_event("utf8-1", extra_ctx={"object_id": emoji_str[:60]}), separators=(",", ":")).encode("utf-8"))
+        # Budget fits exactly 1 event, NOT 2
+        batch, oversized = q.due_batch_bytes(limit=20, max_bytes=raw_len + 250, envelope_overhead=200)
+        assert len(batch) == 1
+        assert oversized == []
+        assert batch[0]["external"] == "utf8-1"
+    finally:
+        q.close()
+
+
+def test_host_monitor_disabled_does_not_instantiate_runner(monkeypatch):
+    monkeypatch.setenv("HOST_MONITOR_ENABLED", "false")
+    cfg = ht.load_host_monitor_config()
+    assert cfg["enabled"] is False

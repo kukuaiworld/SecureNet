@@ -1325,10 +1325,6 @@ def main():
     ch_results = {k: "UNKNOWN_ERROR" for k in ("security", "defender", "system", "application")}
     cycle_ts = time.time()
     sleep_step = min(coll_cfg["poll_interval"], host_cfg["sample_interval"]) if runner else coll_cfg["poll_interval"]
-    # Legacy fallback state only used when HOST_MONITOR_ENABLED=false
-    old = set(psutil.pids()) if runner is None else None
-    net = psutil.net_io_counters() if runner is None else None
-    sockets = {} if runner is None else None
     try:
         while True:
             try:
@@ -1336,6 +1332,7 @@ def main():
                 if state is not None:
                     state.ensure_fresh_approval_if_needed()
                 cycle_collected = 0
+                event_polled = False
                 if (now_m - last_event_poll) >= coll_cfg["poll_interval"]:
                     new_ch = {}
                     for ck in ("security", "defender", "system", "application"):
@@ -1350,12 +1347,14 @@ def main():
                     total_collected += cycle_collected
                     cycle_ts = time.time()
                     last_event_poll = now_m
+                    event_polled = True
                 security = ch_results["security"] in windows_diagnostics.HEALTHY_STATUSES
                 defender = ch_results["defender"] in windows_diagnostics.HEALTHY_STATUSES
 
                 ok1 = True
                 ok2 = True
                 tcp_count = 0
+                should_emit = False
                 if runner is not None:
                     tel, should_emit = runner.tick(ch_results=ch_results)
                     if state is not None:
@@ -1387,38 +1386,15 @@ def main():
                         flow_summary = runner.build_flow_summary(tick - previous)
                         ok2 = emit(queue, dev_id, "flow", "network", "Established TCP connections", **flow_summary)
                         previous = tick
-                else:
-                    # Legacy mode when HOST_MONITOR_ENABLED=false
-                    pids = set(psutil.pids())
-                    current = psutil.net_io_counters()
-                    live = [c for c in psutil.net_connections("tcp") if c.raddr and c.status == "ESTABLISHED"]
-                    peers = [c.raddr for c in live]
-                    tick = time.monotonic()
-                    current_sockets = {(c.pid, c.laddr, c.raddr): sockets.get((c.pid, c.laddr, c.raddr), tick) for c in live}
-                    born = len(current_sockets.keys() - sockets.keys()) if sockets else 0
-                    brief = sum(tick - sockets[k] < 45 for k in sockets.keys() - current_sockets.keys())
-                    owners = Counter(c.pid for c in live if c.pid)
-                    top = []
-                    for pid, count in owners.most_common(5):
-                        try:
-                            name = psutil.Process(pid).name()[:64]
-                        except psutil.Error:
-                            name = "Unavailable"
-                        top.append(dict(process=name, connections=count))
-                    sockets = current_sockets
-                    tcp_count = len(peers)
-                    ok1 = emit(queue, dev_id, "snapshot", "host", "Windows processes",
-                               processes=len(pids), started=len(pids - old),
-                               security_log=security, defender_log=defender,
-                               channel_status=ch_results,
-                               last_collection_ts=cycle_ts,
-                               collected_events=total_collected)
-                    ok2 = emit(queue, dev_id, "flow", "network", "Established TCP connections",
-                               protocol="TCP", duration=round(tick - previous, 2),
-                               new_connections=born, short_lived=brief, owners=len(owners), top_processes=top,
-                               connections=len(peers), destinations=len({r.ip for r in peers}), ports=len({r.port for r in peers}),
-                               sent=max(0, current.bytes_sent - net.bytes_sent), received=max(0, current.bytes_recv - net.bytes_recv))
-                    old, net, previous = pids, current, tick
+                elif event_polled:
+                    # HOST_MONITOR_ENABLED=false: preserve Windows Event Log monitoring without psutil collection.
+                    ok1 = emit(
+                        queue, dev_id, "snapshot", "host", "Windows event channel status",
+                        security_log=security, defender_log=defender,
+                        channel_status=ch_results,
+                        last_collection_ts=cycle_ts,
+                        collected_events=total_collected,
+                    )
                     if state is not None:
                         with state._lock:
                             state.security_log = security
@@ -1427,18 +1403,19 @@ def main():
                             state.last_collection_ts = cycle_ts
                             state.collected_events = total_collected
                             state.last_heartbeat_ts = cycle_ts
+                            state.host_telemetry = None
                 if not (ok1 and ok2):
                     stats = queue.stats()
                     print(f"Queue pressure; overflow={stats['overflow_count']} skipped_routine={stats['skipped_routine_count']}", flush=True)
                 cov = windows_diagnostics.compute_monitoring_coverage(ch_results)
                 if bridge_mode:
-                    if cycle_collected or (runner is None) or should_emit:
+                    if cycle_collected or event_polled or should_emit:
                         print(f"Sample queued {tcp_count} TCP | coverage {cov['available']}/{cov['total']} | events +{cycle_collected}", flush=True)
                 else:
                     retry_wait = flush_direct(client, queue, max_body_bytes=cfg["direct_max_bytes"])
                     if retry_wait:
                         time.sleep(max(0.0, retry_wait - sleep_step))
-                    elif cycle_collected or (runner is None) or should_emit:
+                    elif cycle_collected or event_polled or should_emit:
                         print(f"Sample delivered {tcp_count} TCP | coverage {cov['available']}/{cov['total']} | events +{cycle_collected}", flush=True)
             except (OSError, httpx.HTTPError, sqlite3.Error) as exc:
                 print(type(exc).__name__, flush=True)
