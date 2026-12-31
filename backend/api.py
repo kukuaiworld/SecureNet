@@ -548,7 +548,12 @@ async def lifespan(app):
     if auto_migrate:
         migrate.upgrade_database(engine)
     else:
-        with engine.connect() as conn:
+        with engine.begin() as conn:
+            # One-time hosted rollout of the additive 0003 migration only.
+            if hosted and conn.dialect.name == "postgresql" and migrate.get_current_revision(conn) == "0002_indexes":
+                conn.execute(migrate.text("SELECT pg_advisory_xact_lock(hashtext('sentinel-alembic-migrate'))"))
+                if migrate.get_current_revision(conn) == "0002_indexes":
+                    migrate.command.upgrade(migrate._alembic_config(conn), "0003_device_baselines")
             migrate.validate_schema(conn, require_head=True)
     with engine.begin() as c:
         lock(c, "setup")
