@@ -27,7 +27,7 @@ import db
 
 ROOT = Path(__file__).resolve().parent
 BASELINE_REVISION = "0001_baseline"
-EXPECTED_HEAD = "0002_indexes"
+EXPECTED_HEAD = "0003_device_baselines"
 LEGACY_CORE_TABLES = frozenset({
     "events", "jobs", "incidents", "audit", "labels",
     "models", "tokens", "users", "worker_health",

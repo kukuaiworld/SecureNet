@@ -140,7 +140,7 @@ def test_sqlite_online_backup_wal_with_artifacts_and_cli(tmp_path: Path):
         env={"BACKUP_COMPRESS": "1", "BACKUP_VERIFY_ENABLED": "1"},
     )
     assert manifest["engine"] == "sqlite"
-    assert manifest["schema_revision"] == "0002_indexes"
+    assert manifest["schema_revision"] == "0003_device_baselines"
     assert manifest["verification"]["status"] == "verified"
     assert manifest["backup_format"] == "sqlite_online_gzip"
     assert manifest["row_counts"]["events"] == 30

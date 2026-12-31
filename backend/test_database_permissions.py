@@ -30,7 +30,7 @@ def test_runtime_role_is_dml_only_and_cannot_modify_schema_or_alembic_version():
 
             # Runtime role CAN read alembic_version
             rev = c.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert rev == "0002_indexes"
+            assert rev == "0003_device_baselines"
 
         # Verify DDL and alembic_version mutations are denied
         for stmt in (

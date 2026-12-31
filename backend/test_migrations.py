@@ -79,13 +79,13 @@ def test_fresh_sqlite_migration_and_cli_commands():
         assert _run_cli("current", db_url).stdout.strip() == "<none>"
         hist = _run_cli("history", db_url)
         assert hist.returncode == 0
-        assert "0001_baseline" in hist.stdout and "0002_indexes" in hist.stdout
+        assert "0001_baseline" in hist.stdout and "0003_device_baselines" in hist.stdout
 
         up = _run_cli("upgrade", db_url)
         assert up.returncode == 0, up.stderr
-        assert "revision=0002_indexes" in up.stdout
+        assert "revision=0003_device_baselines" in up.stdout
 
-        assert _run_cli("current", db_url).stdout.strip() == "0002_indexes"
+        assert _run_cli("current", db_url).stdout.strip() == "0003_device_baselines"
         assert _run_cli("pending", db_url).returncode == 0
         st = _run_cli("status", db_url)
         assert st.returncode == 0 and "up_to_date=True" in st.stdout
@@ -110,7 +110,7 @@ def test_legacy_9_table_upgrade_and_backup_restore_on_copy():
         engine = create_engine("sqlite:///" + copy_db.as_posix())
         try:
             res = migrate.upgrade_database(engine)
-            assert res["revision"] == "0002_indexes" and res["tables"] == 15
+            assert res["revision"] == "0003_device_baselines" and res["tables"] == 16
             with engine.connect() as c:
                 assert c.execute(text("SELECT COUNT(*) FROM events")).scalar_one() == 1
                 assert c.execute(text("SELECT COUNT(*) FROM jobs")).scalar_one() == 1
@@ -185,7 +185,7 @@ def test_concurrent_sqlite_migrations_and_baseline_downgrade_blocked():
         try:
             with ThreadPoolExecutor(4) as pool:
                 results = list(pool.map(lambda _: migrate.upgrade_database(engine), range(4)))
-            assert all(r["revision"] == "0002_indexes" and r["ok"] for r in results)
+            assert all(r["revision"] == "0003_device_baselines" and r["ok"] for r in results)
         finally:
             engine.dispose()
 
@@ -217,7 +217,7 @@ def test_failed_migration_does_not_advance_revision():
                 assert migrate.get_current_revision(conn) == "0001_baseline"
             # Recover cleanly on retry
             res = migrate.upgrade_database(engine)
-            assert res["revision"] == "0002_indexes"
+            assert res["revision"] == "0003_device_baselines"
         finally:
             engine.dispose()
 
@@ -292,7 +292,7 @@ def test_postgresql_migration_fresh_existing_and_concurrent():
         try:
             with ThreadPoolExecutor(4) as pool:
                 outs = list(pool.map(lambda _: migrate.upgrade_database(e_fresh), range(4)))
-            assert all(r["revision"] == "0002_indexes" and r["dialect"] == "postgresql" for r in outs)
+            assert all(r["revision"] == "0003_device_baselines" and r["dialect"] == "postgresql" for r in outs)
             with e_fresh.connect() as c:
                 assert migrate.get_pending_revisions(c) == []
         finally:
@@ -312,7 +312,7 @@ def test_postgresql_migration_fresh_existing_and_concurrent():
                     sensitive=0, session="ps1", features={}, score=10, version="pm1",
                 ))
             res = migrate.upgrade_database(e_exist)
-            assert res["revision"] == "0002_indexes"
+            assert res["revision"] == "0003_device_baselines"
             with e_exist.connect() as c:
                 assert c.execute(text("SELECT payload FROM model_bytes WHERE id='pm1'")).scalar_one() == b"\x01\x02\x03model"
                 assert c.execute(text("SELECT COUNT(*) FROM events")).scalar_one() == 1
@@ -329,3 +329,19 @@ def test_postgresql_migration_fresh_existing_and_concurrent():
                 ))
                 c.execute(text(f'DROP DATABASE IF EXISTS "{name}"'))
         admin_engine.dispose()
+
+
+def test_device_baseline_upgrade_preserves_existing_rows():
+    migrate = _import_migrate()
+    engine = create_engine("sqlite:///:memory:")
+    try:
+        with engine.begin() as conn:
+            migrate.command.upgrade(migrate._alembic_config(conn), "0002_indexes")
+            conn.exec_driver_sql("INSERT INTO worker_health (id, ts) VALUES ('probe', 1)")
+            assert migrate.get_pending_revisions(conn) == ["0003_device_baselines"]
+        for _ in range(2):
+            assert migrate.upgrade_database(engine)["revision"] == "0003_device_baselines"
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql("SELECT ts FROM worker_health WHERE id='probe'").scalar_one() == 1
+    finally:
+        engine.dispose()

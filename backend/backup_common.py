@@ -477,7 +477,7 @@ def known_migration_revisions() -> set[str]:
 def get_expected_head_revision() -> str:
     versions_dir = CODE_ROOT / "migrations" / "versions"
     if not versions_dir.is_dir():
-        return "0002_indexes"
+        return "0003_device_baselines"
     rev_re = re.compile(r'^revision\s*=\s*["\']([^"\']+)["\']', re.MULTILINE)
     down_re = re.compile(r'^down_revision\s*=\s*(?:["\']([^"\']+)["\']|None)', re.MULTILINE)
     revs: set[str] = set()
@@ -494,7 +494,7 @@ def get_expected_head_revision() -> str:
     heads = sorted(revs - parents)
     if len(heads) == 1:
         return heads[0]
-    return "0002_indexes"
+    return "0003_device_baselines"
 
 
 def parse_encryption_key_material(raw: str) -> bytes:

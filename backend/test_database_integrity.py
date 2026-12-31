@@ -81,7 +81,7 @@ def test_constraints_and_data_preserved_across_0001_to_0002_upgrade():
                 ))
 
             res = migrate.upgrade_database(db.engine)
-            assert res["revision"] == "0002_indexes"
+            assert res["revision"] == "0003_device_baselines"
 
             with db.engine.connect() as c:
                 assert c.execute(text("SELECT payload FROM model_bytes WHERE id='mod1'")).scalar_one() == blob
@@ -177,8 +177,8 @@ def test_admin_db_health_rbac_minimal_health_and_dashboard_job_counts():
                 assert dh.status_code == 200
                 body = dh.json()
                 assert body["schema_ok"] is True
-                assert body["revision"] == "0002_indexes"
-                assert body["head"] == "0002_indexes"
+                assert body["revision"] == "0003_device_baselines"
+                assert body["head"] == "0003_device_baselines"
                 assert body["pending_migrations"] == []
                 assert body["jobs"] == {"pending": exp_pending, "failed": exp_failed}
                 assert "DATABASE_URL" not in dh.text
@@ -193,7 +193,7 @@ def test_admin_db_health_rbac_minimal_health_and_dashboard_job_counts():
                 assert bad.status_code == 503 and bad.json()["database"]["ok"] is False
                 bad_adm = client.get("/api/admin/db-health")
                 assert bad_adm.status_code == 200 and bad_adm.json()["schema_ok"] is False
-                assert bad_adm.json()["pending_migrations"] == ["0002_indexes"]
+                assert bad_adm.json()["pending_migrations"] == ["0002_indexes", "0003_device_baselines"]
                 client.post("/api/logout", headers=mh)
             db.engine.dispose()
             """,
