@@ -128,6 +128,19 @@ delivery_receipts = Table("delivery_receipts", meta,
                           C("duplicate_count", Integer, nullable=False),
                           C("failed_count", Integer, nullable=False),
                           C("status", String, nullable=False))
+device_baselines = Table("device_baselines", meta,
+                         C("device_id", String, primary_key=True),
+                         C("version", String, nullable=False),
+                         C("state", String, nullable=False),
+                         C("sample_count", Integer, nullable=False, default=0),
+                         C("confidence", Float, nullable=False, default=0.0),
+                         C("last_obs_ts", Float, nullable=True),
+                         C("updated_ts", Float, index=True, nullable=False),
+                         C("risk_score", Integer, nullable=False, default=0),
+                         C("classification", String, nullable=False, default="Normal"),
+                         C("baseline_json", JSON, nullable=False),
+                         C("assessment_json", JSON, nullable=True),
+                         C("cooldown_json", JSON, nullable=True))
 
 # Query-plan-verified indexes matching Alembic revision 0002_indexes.
 Index("ix_jobs_pending_created", jobs.c.created,

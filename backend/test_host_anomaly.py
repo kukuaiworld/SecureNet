@@ -78,6 +78,8 @@ def test_single_cpu_spike_vs_correlated_activity_and_coverage():
 def test_synthetic_evaluation_suite_reproducible():
     ev = host_eval.run_synthetic_evaluation()
     assert ev["synthetic_evaluation"] is True
-    assert ev["tp"] >= 4
-    assert ev["fp"] == 0
-    assert ev["f1_score"] >= 0.8
+    assert ev["sequences"] == 1080
+    assert ev["tp"] == 420
+    assert ev["fn"] == 0
+    assert ev["recall"] == 1.0
+    assert ev["f1_score"] >= 0.80

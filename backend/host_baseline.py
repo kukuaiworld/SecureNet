@@ -274,3 +274,48 @@ class BaselineStore:
             return
         for dev_id, raw in (data.get("devices") or {}).items():
             self._devices[str(dev_id)] = DeviceBaseline.from_dict(raw)
+
+
+def load_device_state_db(conn, table, device_id: str, **default_opts):
+    """Load authoritative DeviceBaseline, assessment, and cooldown state from SQLAlchemy table."""
+    from sqlalchemy import select
+    row = conn.execute(select(table).where(table.c.device_id == str(device_id))).mappings().first()
+    if not row:
+        return DeviceBaseline(device_id, **default_opts), None, {}, None
+    try:
+        base = DeviceBaseline.from_dict(row["baseline_json"])
+    except (TypeError, ValueError):
+        base = DeviceBaseline(device_id, **default_opts)
+    assessment = row["assessment_json"] if isinstance(row["assessment_json"], dict) else None
+    cooldown = dict(row["cooldown_json"]) if isinstance(row["cooldown_json"], dict) else {}
+    return base, assessment, cooldown, row["last_obs_ts"]
+
+
+def save_device_state_db(conn, table, device_id: str, baseline: DeviceBaseline,
+                         assessment: dict | None, cooldown: dict, obs_ts: float,
+                         updated_ts: float | None = None) -> bool:
+    """Atomically upsert behavioural state, refusing to overwrite newer observations."""
+    from sqlalchemy import select, update
+    dev = str(device_id)
+    existing = conn.execute(select(table.c.last_obs_ts).where(table.c.device_id == dev)).first()
+    if existing is not None and existing[0] is not None and float(obs_ts) < float(existing[0]):
+        return False
+    stamp = float(time.time() if updated_ts is None else updated_ts)
+    values = {
+        "version": BASELINE_VERSION,
+        "state": baseline.state(now_ts=obs_ts),
+        "sample_count": baseline._sample_count,
+        "confidence": baseline.confidence(now_ts=obs_ts),
+        "last_obs_ts": float(obs_ts),
+        "updated_ts": stamp,
+        "risk_score": int((assessment or {}).get("risk_score", 0)),
+        "classification": str((assessment or {}).get("classification", "Normal"))[:64],
+        "baseline_json": baseline.to_dict(),
+        "assessment_json": assessment,
+        "cooldown_json": dict(cooldown or {}),
+    }
+    if existing is None:
+        conn.execute(table.insert().values(device_id=dev, **values))
+    else:
+        conn.execute(update(table).where(table.c.device_id == dev).values(**values))
+    return True

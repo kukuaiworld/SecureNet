@@ -26,7 +26,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from db import (meta, engine, events, jobs, cases, audit, labels, models, users,
                 tokens, rate_limits, rate_events, device_pairings, devices, delivery_receipts,
-                lock, now, uid, log, active)
+                device_baselines, lock, now, uid, log, active)
 from detector import train, load, secret
 from db import heartbeat, hosted
 from fastapi.exceptions import RequestValidationError
@@ -1075,9 +1075,13 @@ def _get_behaviour_engines():
     return _behaviour_extractor, _behaviour_baselines
 
 
-def _record_host_behaviour(device_id: str, host_tel: dict):
-    """Ingest host_telemetry_v1 into behavioural extractor, score BEFORE baseline update."""
+def _record_host_behaviour(device_id: str, host_tel: dict, conn=None):
+    """Ingest host_telemetry_v1 atomically using device_baselines as authoritative state.
+
+    Scores BEFORE updating baseline; skips duplicates and delayed observations.
+    """
     import host_anomaly
+    import host_baseline
     import host_telemetry as _ht
     if not isinstance(host_tel, dict):
         return None
@@ -1090,12 +1094,23 @@ def _record_host_behaviour(device_id: str, host_tel: dict):
         ext, store = _get_behaviour_engines()
         ext.ingest(host_tel)
         beh = ext.extract(device_id, window_seconds=300, now_ts=obs_ts)
-        base = store.get(device_id)
-        cd = _behaviour_cooldowns.setdefault(device_id, {})
+        if conn is not None:
+            lock(conn, f"behaviour:{device_id}")
+            base, _prev_assess, cd, last_obs = host_baseline.load_device_state_db(
+                conn, device_baselines, device_id,
+                min_samples=12, min_duration_seconds=3600.0, stale_after_seconds=86400.0,
+            )
+            if last_obs is not None and obs_ts <= float(last_obs):
+                return _prev_assess
+        else:
+            base = store.get(device_id)
+            cd = _behaviour_cooldowns.setdefault(device_id, {})
         assessment = host_anomaly.evaluate_host_behaviour(
             beh, base, health=host_tel.get("health"), now_ts=obs_ts,
             cooldown_state=cd, update_baseline=True, synthetic=is_syn,
         )
+        if conn is not None:
+            host_baseline.save_device_state_db(conn, device_baselines, device_id, base, assessment, cd, obs_ts)
         _behaviour_results[device_id] = assessment
         return assessment
 
@@ -1403,23 +1418,45 @@ def list_devices(request: Request, who=Depends(user)):
 
 @app.get("/api/devices/{device_id}/behaviour")
 def device_behaviour(device_id: str, request: Request, window: int = 300, who=Depends(user)):
+    import host_anomaly
+    import host_baseline
     ip = client_ip(request)
     consume_limit("devices", f"{who}:{ip}", RATE_DEVICES_LIMIT, 60, "/api/devices/behaviour", f"{who}:{ip}")
     if not re.fullmatch(r"^[a-f0-9]{12,64}$", device_id or ""):
         raise HTTPException(422, "Invalid device_id")
     if window not in (10, 60, 300, 900, 3600):
         raise HTTPException(422, "Unsupported window")
+    stamp = now()
     with engine.connect() as c:
         dev = c.execute(select(devices.c.id).where(devices.c.id == device_id)).first()
         if not dev:
             raise HTTPException(404, "Device not found")
+        db_base, db_assess, _cd, db_last_obs = host_baseline.load_device_state_db(
+            c, device_baselines, device_id,
+            min_samples=12, min_duration_seconds=3600.0, stale_after_seconds=86400.0,
+        )
     with _device_telemetry_lock:
         ext, store = _get_behaviour_engines()
-        base_summary = store.get(device_id).summary(now_ts=now())
-        assessment = _behaviour_results.get(device_id)
-        feats = ext.extract(device_id, window_seconds=window, now_ts=now())
+        if db_last_obs is not None:
+            base_summary = db_base.summary(now_ts=stamp)
+            assessment = dict(db_assess) if isinstance(db_assess, dict) else None
+            last_obs = db_last_obs
+        else:
+            base_summary = store.get(device_id).summary(now_ts=stamp)
+            raw_a = _behaviour_results.get(device_id)
+            assessment = dict(raw_a) if isinstance(raw_a, dict) else None
+            last_obs = None
+        feats = ext.extract(device_id, window_seconds=window, now_ts=stamp)
+    # Read-only risk decay computation (never mutates DB or baseline state)
+    current_risk = 0.0
+    if assessment is not None:
+        raw_score = float(assessment.get("risk_score", 0))
+        elapsed = (stamp - float(last_obs)) if (last_obs is not None and stamp > float(last_obs)) else 0.0
+        current_risk = host_anomaly.decay_risk(raw_score, elapsed, half_life_seconds=300.0)
+        assessment["decayed_risk_score"] = current_risk
     return {
         "device_id": device_id,
+        "current_risk_score": current_risk,
         "baseline": base_summary,
         "assessment": assessment,
         "behaviour": feats,
@@ -1457,8 +1494,11 @@ async def ingest(request: Request, x_source_key: str = Header(""), _=Depends(sou
             raise HTTPException(422, "Sample does not match event kind")
     try:
         with engine.begin() as c:
-            return enqueue(c, data, "windows" if data.context.client=="sentinel-windows" else "gateway",
-                           enforce_backpressure=True, detection=detection)
+            res = enqueue(c, data, "windows" if data.context.client=="sentinel-windows" else "gateway",
+                          enforce_backpressure=True, detection=detection)
+            if not res.get("duplicate") and data.context.host_telemetry is not None:
+                _record_host_behaviour(data.context.device, data.context.host_telemetry, conn=c)
+            return res
     except HTTPException as exc:
         if exc.status_code == 503 and exc.detail == "Queue temporarily full":
             _log_rejection("/api/events", "backpressure", f"{src_ref}:{ip}", "queue_full", 10)
@@ -1518,17 +1558,18 @@ async def windows(request: Request, who=Depends(admin_csrf)):
                 if st.host_telemetry is not None and st.host_telemetry.get("device_id") != env.device_id:
                     raise HTTPException(422, "Status host_telemetry device_id does not match authenticated device")
                 merged = _merge_device_telemetry(env.device_id, st)
-                # Also update latest host_telemetry cache from newest accepted snapshot event
+                # Also update latest host_telemetry cache + authoritative DB baseline from newest accepted non-duplicate snapshots
+                dup_set = set(duplicate_ids)
+                recorded_from_events = False
                 for item in env.events:
                     if item.external in accepted_ids and item.context.host_telemetry is not None:
                         snap_st = DeviceTelemetry(host_telemetry=item.context.host_telemetry)
                         _merge_device_telemetry(env.device_id, snap_st)
-                        _record_host_behaviour(env.device_id, item.context.host_telemetry)
-                if st.host_telemetry is not None and not any(
-                    item.external in accepted_ids and item.context.host_telemetry is not None
-                    for item in env.events
-                ):
-                    _record_host_behaviour(env.device_id, st.host_telemetry)
+                        if item.external not in dup_set:
+                            _record_host_behaviour(env.device_id, item.context.host_telemetry, conn=c)
+                            recorded_from_events = True
+                if st.host_telemetry is not None and not recorded_from_events:
+                    _record_host_behaviour(env.device_id, st.host_telemetry, conn=c)
                 st_fields = st.model_fields_set
                 updates = dict(last_seen_ts=stamp)
                 for col in ("pending_count", "retry_count", "failed_count", "queue_capacity"):
