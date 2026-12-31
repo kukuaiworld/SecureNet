@@ -1057,6 +1057,47 @@ class DeviceTelemetry(BaseModel):
 
 _device_telemetry_cache = {}
 _device_telemetry_lock = threading.Lock()
+_behaviour_extractor = None
+_behaviour_baselines = None
+_behaviour_results = {}
+_behaviour_cooldowns = {}
+
+
+def _get_behaviour_engines():
+    global _behaviour_extractor, _behaviour_baselines
+    if _behaviour_extractor is None or _behaviour_baselines is None:
+        import host_features
+        import host_baseline
+        _behaviour_extractor = host_features.HostFeatureExtractor(max_history=300)
+        _behaviour_baselines = host_baseline.BaselineStore(
+            min_samples=12, min_duration_seconds=3600.0, stale_after_seconds=86400.0
+        )
+    return _behaviour_extractor, _behaviour_baselines
+
+
+def _record_host_behaviour(device_id: str, host_tel: dict):
+    """Ingest host_telemetry_v1 into behavioural extractor, score BEFORE baseline update."""
+    import host_anomaly
+    import host_telemetry as _ht
+    if not isinstance(host_tel, dict):
+        return None
+    try:
+        obs_ts = _ht.parse_utc_timestamp(host_tel["ts"]).timestamp()
+    except (KeyError, ValueError):
+        return None
+    is_syn = bool(host_tel.get("synthetic", False))
+    with _device_telemetry_lock:
+        ext, store = _get_behaviour_engines()
+        ext.ingest(host_tel)
+        beh = ext.extract(device_id, window_seconds=300, now_ts=obs_ts)
+        base = store.get(device_id)
+        cd = _behaviour_cooldowns.setdefault(device_id, {})
+        assessment = host_anomaly.evaluate_host_behaviour(
+            beh, base, health=host_tel.get("health"), now_ts=obs_ts,
+            cooldown_state=cd, update_baseline=True, synthetic=is_syn,
+        )
+        _behaviour_results[device_id] = assessment
+        return assessment
 
 def _merge_device_telemetry(device_id, st: DeviceTelemetry):
     fields = st.model_fields_set
@@ -1360,6 +1401,31 @@ def list_devices(request: Request, who=Depends(user)):
         payload["permission_guidance"] = guidance_out
     return payload
 
+@app.get("/api/devices/{device_id}/behaviour")
+def device_behaviour(device_id: str, request: Request, window: int = 300, who=Depends(user)):
+    ip = client_ip(request)
+    consume_limit("devices", f"{who}:{ip}", RATE_DEVICES_LIMIT, 60, "/api/devices/behaviour", f"{who}:{ip}")
+    if not re.fullmatch(r"^[a-f0-9]{12,64}$", device_id or ""):
+        raise HTTPException(422, "Invalid device_id")
+    if window not in (10, 60, 300, 900, 3600):
+        raise HTTPException(422, "Unsupported window")
+    with engine.connect() as c:
+        dev = c.execute(select(devices.c.id).where(devices.c.id == device_id)).first()
+        if not dev:
+            raise HTTPException(404, "Device not found")
+    with _device_telemetry_lock:
+        ext, store = _get_behaviour_engines()
+        base_summary = store.get(device_id).summary(now_ts=now())
+        assessment = _behaviour_results.get(device_id)
+        feats = ext.extract(device_id, window_seconds=window, now_ts=now())
+    return {
+        "device_id": device_id,
+        "baseline": base_summary,
+        "assessment": assessment,
+        "behaviour": feats,
+    }
+
+
 @app.post("/api/http/score")
 async def http_score(request: Request, x_source_key: str = Header(""), _=Depends(source_auth)):
     from detection_input import inspect_async
@@ -1457,6 +1523,12 @@ async def windows(request: Request, who=Depends(admin_csrf)):
                     if item.external in accepted_ids and item.context.host_telemetry is not None:
                         snap_st = DeviceTelemetry(host_telemetry=item.context.host_telemetry)
                         _merge_device_telemetry(env.device_id, snap_st)
+                        _record_host_behaviour(env.device_id, item.context.host_telemetry)
+                if st.host_telemetry is not None and not any(
+                    item.external in accepted_ids and item.context.host_telemetry is not None
+                    for item in env.events
+                ):
+                    _record_host_behaviour(env.device_id, st.host_telemetry)
                 st_fields = st.model_fields_set
                 updates = dict(last_seen_ts=stamp)
                 for col in ("pending_count", "retry_count", "failed_count", "queue_capacity"):

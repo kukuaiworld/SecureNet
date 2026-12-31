@@ -168,7 +168,20 @@ class ProcessMonitor:
                             cm.__exit__(None, None, None)
                     cat = classify_process_name(name)
                     rss = int(getattr(mem_info, "rss", 0) or 0) if mem_info is not None else 0
-                    cpu_f = float(cpu_val) if isinstance(cpu_val, (int, float)) and not isinstance(cpu_val, bool) and math.isfinite(cpu_val) and cpu_val >= 0 else 0.0
+                    # Exclude Windows System Idle Process (PID 0) from active workload CPU aggregation
+                    is_idle = (int(pid) == 0) or str(name or "").strip().lower() in ("system idle process", "idle")
+                    cpu_f = (
+                        0.0
+                        if is_idle
+                        else (
+                            float(cpu_val)
+                            if isinstance(cpu_val, (int, float))
+                            and not isinstance(cpu_val, bool)
+                            and math.isfinite(cpu_val)
+                            and cpu_val >= 0
+                            else 0.0
+                        )
+                    )
                     new_proc_cache[key] = proc
                     current[key] = {
                         "pid": int(pid),
