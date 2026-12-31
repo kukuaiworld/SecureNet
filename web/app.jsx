@@ -350,7 +350,7 @@ function WindowsBridge({role,data,visible}){
         const batch=payload.events||[]
         const st=payload.status||{}
         setBridgeStatus(st)
-        const pendingIds=batch.map(item=>item.external)
+        let pendingIds=batch.map(item=>item.external)
         try{
           const telStatus={
             pending_count:st.pending_count||0,
@@ -364,11 +364,24 @@ function WindowsBridge({role,data,visible}){
           if(typeof st.in_event_log_readers==='boolean')telStatus.in_event_log_readers=st.in_event_log_readers
           if(st.last_collection_ts)telStatus.last_collection_ts=st.last_collection_ts
           if(st.collected_events!=null)telStatus.collected_events=st.collected_events
+          if(st.host_telemetry&&typeof st.host_telemetry==='object')telStatus.host_telemetry=st.host_telemetry
+          const encoder=new TextEncoder()
+          const maxBytes=245760
+          const baseBytes=encoder.encode(JSON.stringify({device_id:connectedId,bridge_token:bridgeToken,status:telStatus,events:[]})).length
+          const sendBatch=[]
+          let usedBytes=baseBytes
+          for(const item of batch){
+            const itemBytes=encoder.encode(JSON.stringify(item)).length+1
+            if(sendBatch.length&&usedBytes+itemBytes>maxBytes)break
+            sendBatch.push(item)
+            usedBytes+=itemBytes
+          }
+          pendingIds=sendBatch.map(item=>item.external)
           const uploaded=await api('windows',{
             device_id:connectedId,
             bridge_token:bridgeToken,
             status:telStatus,
-            events:batch,
+            events:sendBatch,
           })
           if(uploaded&&uploaded.receipt){
             const ackRes=await fetch(bridgeUrl+'/ack',{

@@ -23,7 +23,11 @@ The host monitoring engine runs locally inside the Windows agent with zero activ
 
 ## Queue Priority Protection
 
-`EventQueue.enqueue()` reserves capacity (10% of `max_size`, clamped to `[1, 100]`) for high-priority Windows security events. When the queue reaches the reserve threshold, routine `snapshot` host events are skipped and counted in `skipped_routine_count` rather than starving or evicting security events.
+`EventQueue.enqueue()` reserves capacity (10% of `max_size`, clamped to `[1, 100]` for queues with `max_size >= 20`) for high-priority Windows security events. Both periodic `snapshot` (`layer=host`) and `flow` (`layer=network`) observations are classified as routine. Before enforcing the routine threshold or maximum queue size, eligible `status='acked'` rows are safely reclaimed. Pending security events and failed rows are never evicted or silently deleted.
+
+## Byte-Aware Batching
+
+`EventQueue.due_batch_bytes()` bounds `GET /samples` responses by both `BRIDGE_MAX_BATCH` and `BRIDGE_MAX_UPLOAD_BYTES` (default `245760`, leaving margin under backend `MAX_BODY_BYTES_WINDOWS=262144`) including serialized `status` envelope overhead. `web/app.jsx` applies matching UTF-8 byte slicing on upload, and `flush_direct()` marks individually oversized events failed (`HTTP 413`) instead of retrying infinitely.
 
 ## Privacy & Limitations
 

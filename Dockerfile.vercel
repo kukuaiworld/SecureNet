@@ -10,7 +10,7 @@ WORKDIR /app
 COPY backend/requirements.txt .
 ENV PATH="/opt/venv/bin:$PATH"
 RUN python -m venv /opt/venv && /opt/venv/bin/python -m pip install --no-cache-dir -r requirements.txt
-COPY backend/api.py backend/db.py backend/detector.py backend/migrate.py backend/backup_common.py backend/retention.py backend/windows_events.py backend/windows_diagnostics.py backend/alembic.ini ./
+COPY backend/api.py backend/db.py backend/detector.py backend/migrate.py backend/backup_common.py backend/retention.py backend/windows_events.py backend/windows_diagnostics.py backend/host_telemetry.py backend/alembic.ini ./
 COPY backend/request_model.py backend/detection_input.py backend/request9.json backend/infiltration9.json ./
 COPY backend/migrations ./migrations
 COPY --from=ui /ui/dist dist

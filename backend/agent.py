@@ -148,6 +148,8 @@ def load_bridge_config():
         "pairing_rate_window": _env_int("BRIDGE_PAIRING_RATE_WINDOW_SECONDS", 300, 10, 3600),
         "session_ttl": _env_int("BRIDGE_SESSION_TTL_SECONDS", 3600, 60, 86400),
         "max_batch": _env_int("BRIDGE_MAX_BATCH", 20, 1, 50),
+        "max_upload_bytes": _env_int("BRIDGE_MAX_UPLOAD_BYTES", 245760, 4096, 4194304),
+        "direct_max_bytes": _env_int("AGENT_DIRECT_MAX_BODY_BYTES", 32768, 1024, 1048576),
         "receipt_max_age": _env_int("BRIDGE_RECEIPT_MAX_AGE_SECONDS", 300, 30, 900),
         "queue_max": _env_int("AGENT_QUEUE_MAX", 5000, 10, 100000),
         "db_path": Path(os.getenv("AGENT_DB_PATH") or (ROOT / "agent.db")),
@@ -346,29 +348,37 @@ class EventQueue:
             self.conn.execute("INSERT OR REPLACE INTO checkpoints(channel, record) VALUES (?, ?)", (channel, int(record)))
             self.conn.commit()
 
+    @staticmethod
+    def _is_routine_event(body: dict) -> bool:
+        """Return True for periodic host/network telemetry; never for security evidence."""
+        if not isinstance(body, dict):
+            return False
+        kind = body.get("kind")
+        ctx = body.get("context")
+        layer = ctx.get("layer") if isinstance(ctx, dict) else None
+        return (kind == "snapshot" and layer == "host") or (kind == "flow" and layer == "network")
+
     def enqueue(self, body: dict, created_ts=None) -> bool:
         ext_id = str(body["external"])
         stamp = float(time.time() if created_ts is None else created_ts)
+        is_routine = self._is_routine_event(body)
+        reserve = max(1, min(100, self.max_size // 10)) if self.max_size >= 20 else 0
+        routine_cap = max(1, self.max_size - reserve)
         with self._lock:
             if self.conn.execute("SELECT 1 FROM queue WHERE id=?", (ext_id,)).fetchone():
                 return True
             total = self.conn.execute("SELECT COUNT(*) FROM queue").fetchone()[0]
-            if total >= self.max_size:
-                need = total - self.max_size + 1
+            # Reclaim eligible acknowledged rows before enforcing either routine threshold or max_size.
+            target_cap = routine_cap if is_routine else self.max_size
+            if total >= target_cap:
+                need = total - target_cap + 1
                 self.conn.execute(
                     "DELETE FROM queue WHERE id IN ("
                     "SELECT id FROM queue WHERE status='acked' ORDER BY acked_ts, rowid LIMIT ?)",
                     (need,),
                 )
                 total = self.conn.execute("SELECT COUNT(*) FROM queue").fetchone()[0]
-            # Priority protection: routine telemetry snapshots cannot evict or starve security events.
-            is_routine = (
-                body.get("kind") == "snapshot"
-                and isinstance(body.get("context"), dict)
-                and body["context"].get("layer") == "host"
-            )
-            reserve = max(1, min(100, self.max_size // 10))
-            if is_routine and total >= max(1, self.max_size - reserve):
+            if reserve > 0 and is_routine and total >= routine_cap:
                 skipped = self._get_meta_int("skipped_routine_count") + 1
                 self._set_meta("skipped_routine_count", skipped)
                 self.conn.commit()
@@ -381,7 +391,7 @@ class EventQueue:
             self.conn.execute(
                 "INSERT OR IGNORE INTO queue(id, payload, status, retry_count, created_ts, next_retry_ts) "
                 "VALUES (?, ?, 'pending', 0, ?, 0)",
-                (ext_id, json.dumps(body), stamp),
+                (ext_id, json.dumps(body, separators=(",", ":")), stamp),
             )
             self.conn.commit()
             return True
@@ -395,6 +405,32 @@ class EventQueue:
                 (stamp, int(limit)),
             ).fetchall()
         return [json.loads(r[0]) for r in rows]
+
+    def due_batch_bytes(self, limit: int = 20, max_bytes: int = 245760,
+                        envelope_overhead: int = 2048, now_ts=None) -> tuple[list, list]:
+        """Return (events, oversized_ids) bounded by both count and UTF-8 serialized JSON bytes."""
+        stamp = float(time.time() if now_ts is None else now_ts)
+        budget = max(0, int(max_bytes) - max(0, int(envelope_overhead)))
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT id, payload FROM queue WHERE status='pending' AND next_retry_ts <= ? "
+                "ORDER BY created_ts, rowid LIMIT ?",
+                (stamp, int(limit)),
+            ).fetchall()
+        selected = []
+        oversized = []
+        used = 2  # JSON array brackets "[]"
+        for ext_id, raw_payload in rows:
+            item_bytes = len(raw_payload.encode("utf-8"))
+            sep = 1 if selected else 0
+            if item_bytes + 2 > budget:
+                oversized.append(ext_id)
+                continue
+            if selected and (used + sep + item_bytes > budget):
+                break
+            selected.append(json.loads(raw_payload))
+            used += sep + item_bytes
+        return selected, oversized
 
     def mark_acked(self, external_ids, now_ts=None) -> int:
         stamp = float(time.time() if now_ts is None else now_ts)
@@ -588,12 +624,17 @@ def _retry_delay(retry_after_header, step: int, rng=None) -> float:
 _backoff_step = 0
 
 
-def flush_direct(client, queue: EventQueue, now_ts=None) -> float:
+def flush_direct(client, queue: EventQueue, now_ts=None, max_body_bytes: int = 32768) -> float:
     global _backoff_step
     stamp = float(time.time() if now_ts is None else now_ts)
     batch = queue.due_batch(limit=200, now_ts=stamp)
     for item in batch:
         key = item["external"]
+        encoded_size = len(json.dumps(item, separators=(",", ":")).encode("utf-8"))
+        if encoded_size > max_body_bytes:
+            queue.mark_failed([(key, 413, "Event exceeds max body bytes")], now_ts=stamp)
+            print("Event exceeded direct byte limit; marked failed", encoded_size, flush=True)
+            continue
         response = client.post("/api/events", json=item)
         if response.status_code in _RETRY_STATUSES:
             delay = _retry_delay(response.headers.get("Retry-After", ""), _backoff_step)
@@ -644,6 +685,7 @@ class BridgeState:
         self.last_collection_ts = None
         self.collected_events = 0
         self.last_heartbeat_ts = None
+        self.host_telemetry = None
         self._approval_hash = ""
         self._approval_expires_ts = 0.0
         self._approval_used = False
@@ -711,9 +753,10 @@ class BridgeState:
             coll_ts = self.last_collection_ts
             coll_cnt = self.collected_events
             hb = self.last_heartbeat_ts
+            host_tel = dict(self.host_telemetry) if isinstance(self.host_telemetry, dict) else None
         stats = self.queue.stats()
         fp = public_key_fingerprint(creds["receipt_public_key"]) if creds else None
-        return {
+        snap = {
             "device_id": self.device_id,
             "label": self.label,
             "paired": bool(creds),
@@ -731,6 +774,9 @@ class BridgeState:
             "last_heartbeat_ts": hb,
             **stats,
         }
+        if host_tel is not None:
+            snap["host_telemetry"] = host_tel
+        return snap
 
     def verify_token(self, token: str, origin: str):
         stamp = float(self.clock())
@@ -1052,7 +1098,14 @@ def create_bridge_server(state: BridgeState, host: str = None, port: int = None)
                 self._send_json(200, snap, origin=origin)
                 return
             # Strictly read-only: never deletes or mutates queue rows.
-            events_out = state.queue.due_batch(limit=state.config["max_batch"], now_ts=state.clock())
+            status_bytes = len(json.dumps(snap, separators=(",", ":")).encode("utf-8"))
+            envelope_overhead = status_bytes + 512
+            events_out, _oversized = state.queue.due_batch_bytes(
+                limit=state.config["max_batch"],
+                max_bytes=state.config.get("max_upload_bytes", 245760),
+                envelope_overhead=envelope_overhead,
+                now_ts=state.clock(),
+            )
             self._send_json(200, {"events": events_out, "status": snap}, origin=origin)
 
         def do_POST(self):
@@ -1100,11 +1153,119 @@ def create_bridge_server(state: BridgeState, host: str = None, port: int = None)
     return server
 
 
+class HostTelemetryRunner:
+    """Coordinates HostMonitor, ProcessMonitor, and NetworkMonitor on independent intervals."""
+
+    def __init__(self, device_id: str, host_cfg: dict, mono_clock=None, wall_clock=None):
+        import host_monitor
+        import network_monitor
+        import process_monitor
+        import host_telemetry
+
+        self.device_id = device_id
+        self.cfg = host_cfg
+        self._ht = host_telemetry
+        self.mono_clock = mono_clock or time.monotonic
+        self.wall_clock = wall_clock or time.time
+        self.host_mon = host_monitor.HostMonitor(
+            history_max_samples=host_cfg["history_max_samples"],
+            sample_interval=host_cfg["sample_interval"],
+            mono_clock=self.mono_clock,
+            wall_clock=self.wall_clock,
+        )
+        self.proc_mon = process_monitor.ProcessMonitor(wall_clock=self.wall_clock)
+        self.net_mon = network_monitor.NetworkMonitor(mono_clock=self.mono_clock, salt=device_id)
+        self._last_host_ts = -1e9
+        self._last_proc_ts = -1e9
+        self._last_net_ts = -1e9
+        self._last_upload_ts = -1e9
+        self._last_host_sample = None
+        self._last_proc_sample = None
+        self._last_net_sample = None
+        self.latest_telemetry = None
+        self.sample_ok = 0
+        self.sample_err = 0
+
+    def tick(self, ch_results: dict | None = None, force_upload: bool = False):
+        """Run any due collectors independently; return (telemetry_or_None, should_emit)."""
+        now_m = float(self.mono_clock())
+        if self._last_host_sample is None or (now_m - self._last_host_ts) >= self.cfg["sample_interval"]:
+            try:
+                self._last_host_sample = self.host_mon.sample()
+                self._last_host_ts = now_m
+                self.sample_ok += 1
+            except Exception:
+                self.sample_err += 1
+        if self._last_proc_sample is None or (now_m - self._last_proc_ts) >= self.cfg["process_interval"]:
+            try:
+                self._last_proc_sample = self.proc_mon.sample()
+                self._last_proc_ts = now_m
+            except Exception:
+                self.sample_err += 1
+        if self._last_net_sample is None or (now_m - self._last_net_ts) >= self.cfg["network_interval"]:
+            try:
+                self._last_net_sample = self.net_mon.sample()
+                self._last_net_ts = now_m
+            except Exception:
+                self.sample_err += 1
+
+        if self._last_host_sample is None:
+            return None, False
+
+        try:
+            tel = self._ht.build_host_telemetry(
+                self.device_id,
+                self._last_host_sample,
+                self._last_proc_sample,
+                self._last_net_sample,
+                windows_channel_health=ch_results,
+                max_bytes=self.cfg["max_payload_bytes"],
+            )
+            self.latest_telemetry = tel
+        except Exception:
+            self.sample_err += 1
+            return self.latest_telemetry, False
+
+        should_emit = force_upload or (now_m - self._last_upload_ts) >= self.cfg["upload_interval"]
+        if should_emit:
+            self._last_upload_ts = now_m
+        return tel, should_emit
+
+    def build_flow_summary(self, duration_s: float) -> dict:
+        """Build privacy-preserving aggregate flow summary from cached monitor samples."""
+        ns = self._last_net_sample or {}
+        hs = self._last_host_sample or {}
+        nio = hs.get("network_io") or {}
+        ps = self._last_proc_sample or {}
+        dt = max(0.1, float(duration_s or self.cfg["sample_interval"]))
+        sent_bps = nio.get("bytes_sent_per_sec")
+        recv_bps = nio.get("bytes_recv_per_sec")
+        top_cats = [
+            {"process": f"cat:{cat}"[:64], "connections": int(cnt)}
+            for cat, cnt in sorted((ps.get("categories") or {}).items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+        ]
+        return {
+            "protocol": "TCP",
+            "duration": round(dt, 2),
+            "new_connections": int(ns.get("observed_new_count") or 0),
+            "short_lived": int(ns.get("observed_closed_count") or 0),
+            "owners": len(ps.get("categories") or {}),
+            "top_processes": top_cats,
+            "connections": int(ns.get("established_count") or 0),
+            "destinations": int(ns.get("unique_destinations") or 0),
+            "ports": int(ns.get("unique_remote_ports") or 0),
+            "sent": int(round(sent_bps * dt)) if isinstance(sent_bps, (int, float)) else 0,
+            "received": int(round(recv_bps * dt)) if isinstance(recv_bps, (int, float)) else 0,
+        }
+
+
 def main():
     import msvcrt
 
     bridge_mode = "--bridge" in sys.argv
     cfg = load_bridge_config()
+    import host_telemetry
+    host_cfg = host_telemetry.load_host_monitor_config(bridge_max_body_bytes=cfg["max_body_bytes"])
     dev_id = _device_id()
     queue = EventQueue(cfg["db_path"], max_size=cfg["queue_max"])
     creds = CredentialStore(cfg["cred_path"])
@@ -1158,80 +1319,132 @@ def main():
         with state._lock:
             state.in_event_log_readers = in_elr
     total_collected = 0
-    old = set(psutil.pids())
-    net = psutil.net_io_counters()
+    runner = HostTelemetryRunner(dev_id, host_cfg) if host_cfg["enabled"] else None
+    last_event_poll = -1e9
     previous = time.monotonic()
-    sockets = {}
+    ch_results = {k: "UNKNOWN_ERROR" for k in ("security", "defender", "system", "application")}
+    cycle_ts = time.time()
+    sleep_step = min(coll_cfg["poll_interval"], host_cfg["sample_interval"]) if runner else coll_cfg["poll_interval"]
+    # Legacy fallback state only used when HOST_MONITOR_ENABLED=false
+    old = set(psutil.pids()) if runner is None else None
+    net = psutil.net_io_counters() if runner is None else None
+    sockets = {} if runner is None else None
     try:
         while True:
             try:
+                now_m = time.monotonic()
                 if state is not None:
                     state.ensure_fresh_approval_if_needed()
-                ch_results = {}
                 cycle_collected = 0
-                for ck in ("security", "defender", "system", "application"):
-                    res = windows_events.collect_channel(
-                        queue, dev_id, ck,
-                        batch_size=coll_cfg["batch_size"],
-                        timeout_seconds=coll_cfg["query_timeout"],
-                    )
-                    ch_results[ck] = res["status"]
-                    cycle_collected += int(res.get("collected", 0))
-                total_collected += cycle_collected
-                cycle_ts = time.time()
+                if (now_m - last_event_poll) >= coll_cfg["poll_interval"]:
+                    new_ch = {}
+                    for ck in ("security", "defender", "system", "application"):
+                        res = windows_events.collect_channel(
+                            queue, dev_id, ck,
+                            batch_size=coll_cfg["batch_size"],
+                            timeout_seconds=coll_cfg["query_timeout"],
+                        )
+                        new_ch[ck] = res["status"]
+                        cycle_collected += int(res.get("collected", 0))
+                    ch_results = new_ch
+                    total_collected += cycle_collected
+                    cycle_ts = time.time()
+                    last_event_poll = now_m
                 security = ch_results["security"] in windows_diagnostics.HEALTHY_STATUSES
                 defender = ch_results["defender"] in windows_diagnostics.HEALTHY_STATUSES
-                pids = set(psutil.pids())
-                current = psutil.net_io_counters()
-                live = [c for c in psutil.net_connections("tcp") if c.raddr and c.status == "ESTABLISHED"]
-                peers = [c.raddr for c in live]
-                tick = time.monotonic()
-                current_sockets = {(c.pid, c.laddr, c.raddr): sockets.get((c.pid, c.laddr, c.raddr), tick) for c in live}
-                born = len(current_sockets.keys() - sockets.keys()) if sockets else 0
-                brief = sum(tick - sockets[k] < 45 for k in sockets.keys() - current_sockets.keys())
-                owners = Counter(c.pid for c in live if c.pid)
-                top = []
-                for pid, count in owners.most_common(5):
-                    try:
-                        name = psutil.Process(pid).name()[:64]
-                    except psutil.Error:
-                        name = "Unavailable"
-                    top.append(dict(process=name, connections=count))
-                sockets = current_sockets
-                ok1 = emit(queue, dev_id, "snapshot", "host", "Windows processes",
-                           processes=len(pids), started=len(pids - old),
-                           security_log=security, defender_log=defender,
-                           channel_status=ch_results,
-                           last_collection_ts=cycle_ts,
-                           collected_events=total_collected)
-                ok2 = emit(queue, dev_id, "flow", "network", "Established TCP connections",
-                           protocol="TCP", duration=round(tick - previous, 2),
-                           new_connections=born, short_lived=brief, owners=len(owners), top_processes=top,
-                           connections=len(peers), destinations=len({r.ip for r in peers}), ports=len({r.port for r in peers}),
-                           sent=max(0, current.bytes_sent - net.bytes_sent), received=max(0, current.bytes_recv - net.bytes_recv))
-                old, net, previous = pids, current, tick
-                if state is not None:
-                    with state._lock:
-                        state.security_log = security
-                        state.defender_log = defender
-                        state.channel_status = dict(ch_results)
-                        state.last_collection_ts = cycle_ts
-                        state.collected_events = total_collected
-                        state.last_heartbeat_ts = cycle_ts
+
+                ok1 = True
+                ok2 = True
+                tcp_count = 0
+                if runner is not None:
+                    tel, should_emit = runner.tick(ch_results=ch_results)
+                    if state is not None:
+                        with state._lock:
+                            state.security_log = security
+                            state.defender_log = defender
+                            state.channel_status = dict(ch_results)
+                            state.last_collection_ts = cycle_ts
+                            state.collected_events = total_collected
+                            state.last_heartbeat_ts = time.time()
+                            if tel is not None:
+                                state.host_telemetry = tel
+                    if tel is not None and should_emit:
+                        tick = time.monotonic()
+                        proc_block = tel.get("process") or {}
+                        net_block = tel.get("network") or {}
+                        sys_block = tel.get("system") or {}
+                        tcp_count = int(net_block.get("established_count") or 0)
+                        ok1 = emit(
+                            queue, dev_id, "snapshot", "host", "Windows host telemetry",
+                            processes=int(proc_block.get("active_count") or sys_block.get("active_processes") or 0),
+                            started=int(proc_block.get("new_count") or 0),
+                            security_log=security, defender_log=defender,
+                            channel_status=ch_results,
+                            last_collection_ts=cycle_ts,
+                            collected_events=total_collected,
+                            host_telemetry=tel,
+                        )
+                        flow_summary = runner.build_flow_summary(tick - previous)
+                        ok2 = emit(queue, dev_id, "flow", "network", "Established TCP connections", **flow_summary)
+                        previous = tick
+                else:
+                    # Legacy mode when HOST_MONITOR_ENABLED=false
+                    pids = set(psutil.pids())
+                    current = psutil.net_io_counters()
+                    live = [c for c in psutil.net_connections("tcp") if c.raddr and c.status == "ESTABLISHED"]
+                    peers = [c.raddr for c in live]
+                    tick = time.monotonic()
+                    current_sockets = {(c.pid, c.laddr, c.raddr): sockets.get((c.pid, c.laddr, c.raddr), tick) for c in live}
+                    born = len(current_sockets.keys() - sockets.keys()) if sockets else 0
+                    brief = sum(tick - sockets[k] < 45 for k in sockets.keys() - current_sockets.keys())
+                    owners = Counter(c.pid for c in live if c.pid)
+                    top = []
+                    for pid, count in owners.most_common(5):
+                        try:
+                            name = psutil.Process(pid).name()[:64]
+                        except psutil.Error:
+                            name = "Unavailable"
+                        top.append(dict(process=name, connections=count))
+                    sockets = current_sockets
+                    tcp_count = len(peers)
+                    ok1 = emit(queue, dev_id, "snapshot", "host", "Windows processes",
+                               processes=len(pids), started=len(pids - old),
+                               security_log=security, defender_log=defender,
+                               channel_status=ch_results,
+                               last_collection_ts=cycle_ts,
+                               collected_events=total_collected)
+                    ok2 = emit(queue, dev_id, "flow", "network", "Established TCP connections",
+                               protocol="TCP", duration=round(tick - previous, 2),
+                               new_connections=born, short_lived=brief, owners=len(owners), top_processes=top,
+                               connections=len(peers), destinations=len({r.ip for r in peers}), ports=len({r.port for r in peers}),
+                               sent=max(0, current.bytes_sent - net.bytes_sent), received=max(0, current.bytes_recv - net.bytes_recv))
+                    old, net, previous = pids, current, tick
+                    if state is not None:
+                        with state._lock:
+                            state.security_log = security
+                            state.defender_log = defender
+                            state.channel_status = dict(ch_results)
+                            state.last_collection_ts = cycle_ts
+                            state.collected_events = total_collected
+                            state.last_heartbeat_ts = cycle_ts
                 if not (ok1 and ok2):
-                    print("Queue capacity reached; overflow count:", queue.stats()["overflow_count"], flush=True)
+                    stats = queue.stats()
+                    print(f"Queue pressure; overflow={stats['overflow_count']} skipped_routine={stats['skipped_routine_count']}", flush=True)
                 cov = windows_diagnostics.compute_monitoring_coverage(ch_results)
                 if bridge_mode:
-                    print(f"Sample queued {len(peers)} TCP | coverage {cov['available']}/{cov['total']} | events +{cycle_collected}", flush=True)
+                    if cycle_collected or (runner is None) or should_emit:
+                        print(f"Sample queued {tcp_count} TCP | coverage {cov['available']}/{cov['total']} | events +{cycle_collected}", flush=True)
                 else:
-                    retry_wait = flush_direct(client, queue)
+                    retry_wait = flush_direct(client, queue, max_body_bytes=cfg["direct_max_bytes"])
                     if retry_wait:
-                        time.sleep(max(0.0, retry_wait - coll_cfg["poll_interval"]))
-                    else:
-                        print(f"Sample delivered {len(peers)} TCP | coverage {cov['available']}/{cov['total']} | events +{cycle_collected}", flush=True)
+                        time.sleep(max(0.0, retry_wait - sleep_step))
+                    elif cycle_collected or (runner is None) or should_emit:
+                        print(f"Sample delivered {tcp_count} TCP | coverage {cov['available']}/{cov['total']} | events +{cycle_collected}", flush=True)
             except (OSError, httpx.HTTPError, sqlite3.Error) as exc:
                 print(type(exc).__name__, flush=True)
-            time.sleep(coll_cfg["poll_interval"])
+            time.sleep(sleep_step)
+    except KeyboardInterrupt:
+        print("Shutting down Sentinel agent...", flush=True)
     finally:
         if server is not None:
             server.shutdown()

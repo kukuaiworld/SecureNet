@@ -18,6 +18,7 @@ backend/*
 !backend/retention.py
 !backend/windows_events.py
 !backend/windows_diagnostics.py
+!backend/host_telemetry.py
 !backend/alembic.ini
 !backend/migrations/
 !backend/migrations/**

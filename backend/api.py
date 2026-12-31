@@ -874,6 +874,15 @@ class Context(BaseModel):
     last_collection_ts: float = Field(default=0, ge=0)
     collected_events: int = Field(default=0, ge=0, le=10**9)
     flow_features: dict[str,float] = Field(default_factory=dict,max_length=15)
+    host_telemetry: dict | None = Field(default=None)
+
+    @field_validator("host_telemetry")
+    @classmethod
+    def _validate_host_telemetry(cls, value):
+        if value is None:
+            return None
+        import host_telemetry as _ht
+        return _ht.validate_host_telemetry(value, max_bytes=_ht.DEFAULT_MAX_PAYLOAD_BYTES)
 
     @field_validator("channel_status")
     @classmethod
@@ -934,7 +943,24 @@ def stored_context(context):
     return normalized
 
 
+def _validate_host_telemetry_binding(data: Event, expected_device: str | None = None):
+    """Ensure context.host_telemetry is only present on authorized host snapshot events with matching identity."""
+    ht = data.context.host_telemetry
+    if ht is None:
+        return
+    if data.kind != "snapshot" or data.context.layer != "host":
+        raise HTTPException(422, "host_telemetry is only valid for host snapshot events")
+    ht_dev = ht.get("device_id")
+    if data.context.device and ht_dev != data.context.device:
+        raise HTTPException(422, "host_telemetry device_id does not match context.device")
+    if expected_device and ht_dev != expected_device:
+        raise HTTPException(422, "host_telemetry device_id does not match authenticated device")
+    if bool(ht.get("synthetic", False)) != bool(data.context.synthetic):
+        raise HTTPException(422, "host_telemetry synthetic flag does not match context.synthetic")
+
+
 def enqueue(c, data, source, enforce_backpressure=False, *, detection=None):
+    _validate_host_telemetry_binding(data)
     if data.context.flow_features:
         from pathlib import Path
         if hosted or not Path("flow.joblib").exists():
@@ -1005,6 +1031,15 @@ class DeviceTelemetry(BaseModel):
     in_event_log_readers: bool | None = None
     last_collection_ts: float | None = Field(default=None, ge=0)
     collected_events: int | None = Field(default=None, ge=0, le=10**9)
+    host_telemetry: dict | None = Field(default=None)
+
+    @field_validator("host_telemetry")
+    @classmethod
+    def _validate_status_host_telemetry(cls, value):
+        if value is None:
+            return None
+        import host_telemetry as _ht
+        return _ht.validate_host_telemetry(value, max_bytes=_ht.DEFAULT_MAX_PAYLOAD_BYTES)
 
     @field_validator("channel_status")
     @classmethod
@@ -1038,6 +1073,22 @@ def _merge_device_telemetry(device_id, st: DeviceTelemetry):
             cur["last_collection_ts"] = float(st.last_collection_ts)
         if "collected_events" in fields and st.collected_events is not None:
             cur["collected_events"] = int(st.collected_events)
+        if "host_telemetry" in fields and st.host_telemetry is not None:
+            import host_telemetry as _ht
+            try:
+                new_ts = _ht.parse_utc_timestamp(st.host_telemetry["ts"]).timestamp()
+            except (KeyError, ValueError):
+                new_ts = None
+            prev_ht = cur.get("host_telemetry")
+            prev_ts = None
+            if isinstance(prev_ht, dict) and prev_ht.get("ts"):
+                try:
+                    prev_ts = _ht.parse_utc_timestamp(prev_ht["ts"]).timestamp()
+                except ValueError:
+                    prev_ts = None
+            # Reject delayed older observations from overwriting newer host telemetry
+            if new_ts is not None and (prev_ts is None or new_ts >= prev_ts):
+                cur["host_telemetry"] = st.host_telemetry
         if "security_log" in fields:
             cur["security_log"] = bool(st.security_log)
         elif "security" in merged_ch:
@@ -1059,7 +1110,8 @@ def _load_device_telemetry_with_fallback(c, dev_row):
     ch_status = dict(cached.get("channel_status") or {})
     last_coll = cached.get("last_collection_ts")
     collected_cnt = cached.get("collected_events")
-    if not ch_status or last_coll is None or collected_cnt is None:
+    host_tel = cached.get("host_telemetry")
+    if not ch_status or last_coll is None or collected_cnt is None or host_tel is None:
         snap = c.execute(
             select(events.c.context, events.c.ts)
             .where(events.c.source == "windows", events.c.kind == "snapshot", events.c.actor == f"host.{dev_id}")
@@ -1081,13 +1133,15 @@ def _load_device_telemetry_with_fallback(c, dev_row):
                 last_coll = float(snap.ts)
             if collected_cnt is None and sctx.get("collected_events") is not None:
                 collected_cnt = int(sctx["collected_events"])
+            if host_tel is None and isinstance(sctx.get("host_telemetry"), dict):
+                host_tel = sctx["host_telemetry"]
     sec_bool = cached.get("security_log", bool(dev_row["security_log"]))
     dfd_bool = cached.get("defender_log", bool(dev_row["defender_log"]))
     if "security" not in ch_status and sec_bool:
         ch_status["security"] = windows_diagnostics.AVAILABLE
     if "defender" not in ch_status and dfd_bool:
         ch_status["defender"] = windows_diagnostics.AVAILABLE
-    return {
+    result = {
         "channel_status": ch_status,
         "in_event_log_readers": cached.get("in_event_log_readers"),
         "last_collection_ts": last_coll,
@@ -1096,6 +1150,9 @@ def _load_device_telemetry_with_fallback(c, dev_row):
         "defender_log": dfd_bool,
         "monitoring_coverage": windows_diagnostics.compute_monitoring_coverage(ch_status),
     }
+    if host_tel is not None:
+        result["host_telemetry"] = host_tel
+    return result
 
 class WindowsEnvelope(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
@@ -1274,6 +1331,8 @@ def list_devices(request: Request, who=Depends(user)):
                 "monitoring_coverage": tel["monitoring_coverage"],
                 "paired_ts": r["paired_ts"],
             }
+            if "host_telemetry" in tel:
+                entry["host_telemetry"] = tel["host_telemetry"]
             if who != "viewer":
                 entry["key_version"] = r["key_version"]
                 entry["paired_by"] = r["paired_by"]
@@ -1372,6 +1431,7 @@ async def windows(request: Request, who=Depends(admin_csrf)):
                         rejected.append({"external": item.external, "status": 422, "detail": "Invalid Windows telemetry"})
                         continue
                     try:
+                        _validate_host_telemetry_binding(item, expected_device=env.device_id)
                         with c.begin_nested():
                             res = enqueue(c, item, "windows", enforce_backpressure=True)
                     except HTTPException as exc:
@@ -1384,7 +1444,15 @@ async def windows(request: Request, who=Depends(admin_csrf)):
                     if res.get("duplicate"):
                         duplicate_ids.append(item.external)
                 st = env.status
+                # Enforce device identity match on status-level host_telemetry too
+                if st.host_telemetry is not None and st.host_telemetry.get("device_id") != env.device_id:
+                    raise HTTPException(422, "Status host_telemetry device_id does not match authenticated device")
                 merged = _merge_device_telemetry(env.device_id, st)
+                # Also update latest host_telemetry cache from newest accepted snapshot event
+                for item in env.events:
+                    if item.external in accepted_ids and item.context.host_telemetry is not None:
+                        snap_st = DeviceTelemetry(host_telemetry=item.context.host_telemetry)
+                        _merge_device_telemetry(env.device_id, snap_st)
                 st_fields = st.model_fields_set
                 updates = dict(last_seen_ts=stamp)
                 for col in ("pending_count", "retry_count", "failed_count", "queue_capacity"):

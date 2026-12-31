@@ -17,7 +17,7 @@ ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 USER sentinel
 COPY backend/requirements.txt .
 RUN python -m venv "$VIRTUAL_ENV" && python -m pip install --no-cache-dir -r requirements.txt
-COPY --chown=sentinel:sentinel backend/api.py backend/db.py backend/detector.py backend/worker.py backend/benchmark.py backend/migrate.py backend/backup_common.py backend/retention.py backend/windows_events.py backend/windows_diagnostics.py backend/alembic.ini ./
+COPY --chown=sentinel:sentinel backend/api.py backend/db.py backend/detector.py backend/worker.py backend/benchmark.py backend/migrate.py backend/backup_common.py backend/retention.py backend/windows_events.py backend/windows_diagnostics.py backend/host_telemetry.py backend/alembic.ini ./
 COPY --chown=sentinel:sentinel backend/migrations ./migrations
 COPY backend/request_model.py backend/detection_input.py backend/request9.json backend/infiltration9.json ./
 COPY --chown=sentinel:sentinel backend/benchmark.json flow.jobli[b] ./

@@ -1,4 +1,4 @@
-"""Unit tests for backend/host_telemetry.py (Task 06A)."""
+"""Unit tests for backend/host_telemetry.py (Task 06A/06A.1)."""
 import math
 import pytest
 import sys
@@ -21,6 +21,8 @@ def test_build_and_validate_host_telemetry_v1():
     assert payload["schema_version"] == "host_telemetry_v1"
     assert payload["synthetic"] is True
     assert payload["health"]["windows_events"] == "ACCESS_DENIED"
+    # Missing process component must keep data_quality == "partial"
+    assert payload["data_quality"] == "partial"
     ht.validate_host_telemetry(payload)
 
 
@@ -40,6 +42,52 @@ def test_rejects_nan_infinity_and_oversized():
 
     with pytest.raises(ValueError):
         ht.validate_host_telemetry(payload, max_bytes=32)
+
+
+def test_rejects_naive_timestamp_and_normalizes_offset_to_utc():
+    mon = hm.HostMonitor()
+    payload = ht.build_host_telemetry("abcdef123456", mon.sample())
+
+    naive = dict(payload, ts="2026-12-31T12:00:00")
+    with pytest.raises(ValueError, match="timezone-aware"):
+        ht.validate_host_telemetry(naive)
+
+    offset = dict(payload, ts="2026-12-31T17:30:00+05:30")
+    cleaned = ht.validate_host_telemetry(offset)
+    assert cleaned["ts"] == "2026-12-31T12:00:00+00:00"
+
+
+def test_rejects_booleans_as_numbers_and_sensitive_fields():
+    mon = hm.HostMonitor()
+    payload = ht.build_host_telemetry("abcdef123456", mon.sample())
+
+    bad_bool = dict(payload)
+    bad_bool["cpu"] = dict(payload["cpu"], percent=True)
+    with pytest.raises(ValueError):
+        ht.validate_host_telemetry(bad_bool)
+
+    bad_secret = dict(payload)
+    bad_secret["cpu"] = dict(payload["cpu"], password="leak")
+    with pytest.raises(ValueError, match="Forbidden sensitive field"):
+        ht.validate_host_telemetry(bad_secret)
+
+    bad_comp = dict(payload)
+    bad_comp["health"] = dict(payload["health"], unknown_component="AVAILABLE")
+    with pytest.raises(ValueError, match="Unsupported health component"):
+        ht.validate_host_telemetry(bad_comp)
+
+
+def test_complete_quality_requires_all_core_components():
+    health_missing = {
+        "cpu": "AVAILABLE",
+        "memory": "AVAILABLE",
+        "disk": "AVAILABLE",
+        "network": "AVAILABLE",
+    }
+    assert ht.compute_data_quality(health_missing) == "partial"
+
+    health_full = dict(health_missing, process="AVAILABLE")
+    assert ht.compute_data_quality(health_full) == "complete"
 
 
 def test_config_validation(monkeypatch):
