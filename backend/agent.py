@@ -361,6 +361,18 @@ class EventQueue:
                     (need,),
                 )
                 total = self.conn.execute("SELECT COUNT(*) FROM queue").fetchone()[0]
+            # Priority protection: routine telemetry snapshots cannot evict or starve security events.
+            is_routine = (
+                body.get("kind") == "snapshot"
+                and isinstance(body.get("context"), dict)
+                and body["context"].get("layer") == "host"
+            )
+            reserve = max(1, min(100, self.max_size // 10))
+            if is_routine and total >= max(1, self.max_size - reserve):
+                skipped = self._get_meta_int("skipped_routine_count") + 1
+                self._set_meta("skipped_routine_count", skipped)
+                self.conn.commit()
+                return False
             if total >= self.max_size:
                 overflow = self._get_meta_int("overflow_count") + 1
                 self._set_meta("overflow_count", overflow)
@@ -460,6 +472,7 @@ class EventQueue:
                 counts[st] = int(cnt)
                 retries += int(ret or 0)
             overflow = self._get_meta_int("overflow_count")
+            skipped_routine = self._get_meta_int("skipped_routine_count")
             last_sync = self._get_meta_float("last_sync_ts")
         return {
             "pending_count": counts.get("pending", 0),
@@ -467,6 +480,7 @@ class EventQueue:
             "acked_count": counts.get("acked", 0),
             "retry_count": retries,
             "overflow_count": overflow,
+            "skipped_routine_count": skipped_routine,
             "queue_capacity": self.max_size,
             "last_sync_ts": last_sync,
         }
