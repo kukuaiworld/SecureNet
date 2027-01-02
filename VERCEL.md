@@ -72,7 +72,12 @@ Before any deployment select Settings → Deployment Protection → Vercel
 Authentication → All Deployments. Keep it enabled. Standard Protection
 leaves production domains open. Review exceptions, share links and automation
 bypasses. Test anonymous requests against production and generated URLs.
-The local agent targets localhost (or pairs with an authorized dashboard origin via
+On Windows, run `start-cloud-monitor.cmd` to enable sync during authenticated
+administrator sessions. Set `SENTINEL_URL` to your trusted HTTPS origin before
+launching for deployments other than SecureNet. Allow local network access if
+prompted. See [Windows monitoring](docs/WINDOWS_BRIDGE_SECURITY.md).
+
+The manual agent targets localhost (or pairs with an authorized dashboard origin via
 the loopback bridge documented in `docs/WINDOWS_BRIDGE_SECURITY.md`, requiring
 explicit single-use local approval, Chrome/Edge Local Network Access permission, and matching
 `BRIDGE_TRUSTED_ORIGINS` / `TRUSTED_ORIGINS`; optionally set `BRIDGE_RECEIPT_PUBLIC_KEY`

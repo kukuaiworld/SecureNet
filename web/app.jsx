@@ -168,7 +168,7 @@ function Pulse({data,hours,range,go}){
       {k}<span>{['90–100','75–89','65–74'][idx]}</span><b>{n}</b><ChevronRight/>
     </button>)}</div></section></div>
 }
-function WindowsBridge({role,data,visible}){
+function WindowsBridge({role,data,visible,online,offline}){
   const admin=role==='admin'
   const [info,setInfo]=useState({bridge_port:null,receipt_key_fingerprint:null,devices:[],delivery_history:[]})
   const [bridgeStatus,setBridgeStatus]=useState(null)
@@ -190,7 +190,7 @@ function WindowsBridge({role,data,visible}){
       if(res)setInfo(res)
     }catch{}
   }
-  useEffect(()=>{if(visible)refreshDevices()},[visible,data?.clock?Math.floor(data.clock/10):0])
+  useEffect(()=>{if(visible||admin&&!port)refreshDevices()},[visible,admin,data?.clock?Math.floor(data.clock/10):0])
   useEffect(()=>{
     let mounted=true
     async function checkPerm(){
@@ -260,20 +260,41 @@ function WindowsBridge({role,data,visible}){
     }catch(e){setMessage(e.message)}finally{setWorking(false)}
   }
 
+  const attempted=React.useRef(false)
+  const mounted=React.useRef(true)
+  useEffect(()=>()=>{mounted.current=false},[])
+  useEffect(()=>{
+    if(!admin||!port||attempted.current||working||bridgeToken||mode!=='idle')return
+    attempted.current=true
+    completePairing()
+  },[port,admin])
+
   async function completePairing(e){
-    e.preventDefault()
-    if(working||!approvalCode.trim()||!pairingCode)return
+    e?.preventDefault()
+    if(working||!admin||(e&&(!approvalCode.trim()||!pairingCode)))return
     setWorking(true);setMessage('')
     let issuedToken=''
     try{
-      const pair=await bridgeFetch('/pair',{
+      const post=(path,body)=>bridgeFetch(path,{
         method:'POST',skipAuth:true,
         headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({approval_code:approvalCode.trim()}),
+        body:JSON.stringify(body),signal:AbortSignal.timeout(12000)
       })
+      let code=pairingCode, pair
+      if(e){
+        pair=await post('/pair',{approval_code:approvalCode.trim()})
+      }else{
+        const {challenge}=await post('/auto',{auto:'challenge'})
+        if(!challenge||!mounted.current)return
+        const ticket=await api('devices/auto',{challenge})
+        if(!ticket||!mounted.current)return
+        code=ticket.pairing_code
+        pair=await post('/auto',{proof:ticket.proof})
+      }
       issuedToken=pair.bridge_token
+      if(!mounted.current)throw Error('Signed out')
       const confirmed=await api('devices/confirm',{
-        pairing_code:pairingCode,
+        pairing_code:code,
         device_id:pair.device_id,
         label:pair.device_label||'Windows PC',
         bridge_token:pair.bridge_token,
@@ -295,12 +316,12 @@ function WindowsBridge({role,data,visible}){
       setConnectedId(confirmed.device_id)
       setConnState('Connected')
       setMode('idle')
-      setMessage('Device paired and connected.')
+      setMessage('')
       issuedToken=''
       await refreshDevices()
     }catch(err){
       if(issuedToken)await fetch(bridgeUrl+'/disconnect',{method:'POST',credentials:'omit',redirect:'error',cache:'no-store',headers:{'X-Bridge-Token':issuedToken}}).catch(()=>{})
-      setMessage(err.message)
+      setMessage(!e&&err.network?'Start the Windows agent on this PC, then try again.':err.message)
     }finally{
       setPairingCode('')
       setApprovalCode('')
@@ -389,7 +410,8 @@ function WindowsBridge({role,data,visible}){
           headers:{'X-Bridge-Token':bridgeToken},
           signal:control.signal,credentials:'omit',redirect:'error',cache:'no-store',
         })
-        if(res.status===401){setBridgeToken('');setConnState('Session expired');setMessage('Bridge session expired. Click Reconnect.');return}
+        if(res.status===401){setBridgeToken('');setConnState('Session expired');completePairing();return}
+        if(res.status===403){setBridgeToken('');setConnState('Disconnected');setMessage('Another session may be monitoring this PC.');return}
         if(!res.ok){const d=await res.json().catch(()=>({}));throw Object.assign(Error(d.detail||'Bridge error'),{status:res.status})}
         const payload=await res.json()
         const batch=payload.events||[]
@@ -422,13 +444,15 @@ function WindowsBridge({role,data,visible}){
             usedBytes+=itemBytes
           }
           pendingIds=sendBatch.map(item=>item.external)
+          if(control.signal.aborted)return
           const uploaded=await api('windows',{
             device_id:connectedId,
             bridge_token:bridgeToken,
             status:telStatus,
             events:sendBatch,
           })
-          if(uploaded&&uploaded.receipt){
+          if(!uploaded){setBridgeToken('');setConnState('Session expired');return}
+          if(uploaded.receipt){
             const ackRes=await fetch(bridgeUrl+'/ack',{
               method:'POST',signal:control.signal,credentials:'omit',redirect:'error',cache:'no-store',
               headers:{'Content-Type':'application/json','X-Bridge-Token':bridgeToken},
@@ -438,9 +462,10 @@ function WindowsBridge({role,data,visible}){
           }
           backoff=0
           setConnState('Connected')
-          if(batch.length)setMessage('Last sync · '+new Date().toLocaleTimeString()+' ('+uploaded.accepted+' accepted'+(uploaded.rejected?.length?', '+uploaded.rejected.length+' rejected':'')+')')
+          setMessage(uploaded.rejected?.length?uploaded.rejected.length+' events rejected':'')
         }catch(apiErr){
-          if(apiErr?.status===401){setBridgeToken('');setConnState('Session expired');setMessage('Bridge session expired. Click Reconnect.');return}
+          setConnState('Sync paused')
+          if(apiErr?.status===401||apiErr?.status===403){setBridgeToken('');setConnState('Session expired');setMessage('Windows sync stopped. Check your session.');return}
           if(apiErr?.status===429||apiErr?.status===503){
             wait=Math.min(60000,Math.max((apiErr.retryAfter||0)*1000,5000*(2**Math.min(backoff,4))))+Math.random()*500
             backoff=Math.min(backoff+1,5)
@@ -489,44 +514,49 @@ function WindowsBridge({role,data,visible}){
   const guidance=admin?(info.permission_guidance||[]):[]
   const chBadge=k=>{const v=chStatus[k]||(k==='security'&&secLog?'AVAILABLE':k==='defender'&&dfdLog?'AVAILABLE':'UNKNOWN');return v}
 
-  return <section>
-    <div className="line"><h2>Windows Security Monitoring &amp; Bridge</h2>
-      <div className="health">
-        <small className={connState==='Connected'?'live':'down'}>{bridgeToken?connState:(primary?.session_active?'Session active (other tab)':'Disconnected')}</small>
-        <small>{paired?'Paired':'Not paired'}</small>
-        <small>{covAvail}/4 channels ({covPct}%)</small>
+  const active=bridgeToken&&connState==='Connected'&&!offline
+  const recent=data.stream.filter(e=>e.source==='console'&&!e.context?.synthetic).slice(0,4)
+  return <section className="monitor">
+    <div className="monitorRow">
+      <div className="monitorIcon"><ShieldCheck/></div>
+      <div><h2>App activity</h2>
+        <p>Sign-ins, sign-outs and incident views are recorded automatically.</p>
+        <small>{offline?'Waiting for the server':!online?'Detection worker unavailable':'Last updated '+time(data.clock)}</small>
       </div>
+      <b className={online?'live':'down'}>{online?'Monitoring':offline?'Offline':'Delayed'}</b>
     </div>
-    <div className="metrics">
-      <div><small>Authorized device</small><strong>{primary?primary.id:'None'}</strong></div>
-      <div><small>Bridge availability</small><strong>{bridgeToken?'Reachable':'Not connected'}</strong></div>
-      <div><small>Monitoring coverage</small><strong>{covAvail} / 4 ({covPct}%)</strong></div>
-      <div><small>Last collection</small><strong>{collTs?time(collTs):'—'}</strong></div>
-      <div><small>Last heartbeat</small><strong>{hb?time(hb):'—'}</strong></div>
-      <div><small>Last sync</small><strong>{syncTs?time(syncTs):'—'}</strong></div>
-      <div><small>Collected events</small><strong>{collectedCnt}</strong></div>
-      <div><small>Pending events</small><strong>{pending}</strong></div>
-      <div><small>Retry count</small><strong>{bridgeStatus?.retry_count??primary?.retry_count??0}</strong></div>
-      <div><small>Failed deliveries</small><strong>{bridgeStatus?.failed_count??primary?.failed_count??0}</strong></div>
-      <div><small>Queue utilization</small><strong>{capacity?pending+' / '+capacity+' ('+util+')':'—'}</strong></div>
-      <div><small>Security channel</small><strong>{chBadge('security')}</strong></div>
-      <div><small>Defender channel</small><strong>{chBadge('defender')}</strong></div>
-      <div><small>System channel</small><strong>{chBadge('system')}</strong></div>
-      <div><small>Application channel</small><strong>{chBadge('application')}</strong></div>
-      <div><small>Browser permission</small><strong>{permStatus}</strong></div>
-      {role!=='viewer'&&(bridgeStatus?.receipt_key_fingerprint||info.receipt_key_fingerprint)&&<div><small>Receipt key fingerprint</small><strong>{bridgeStatus?.receipt_key_fingerprint||info.receipt_key_fingerprint}</strong></div>}
+    {recent.length>0&&<details><summary>Recent app activity</summary>
+      {recent.map(e=><article className="line" key={e.id}><b>{readable(e.kind)}</b><span>{e.actor}</span><small>{time(e.ts)}</small></article>)}
+    </details>}
+    <div className="monitorRow windowsRow">
+      <div className="monitorIcon"><Layers/></div>
+      <div><h2>Windows activity</h2>
+        <p>{active?'Windows logs and network activity sync while this tab is open.':admin?'Run start-cloud-monitor.cmd on this PC and allow local network access. It connects automatically at admin sign-in.':'An administrator can start the Windows agent to sync device activity.'}</p>
+        {active&&<small>{covAvail} of 4 log channels available · {pending} pending {syncTs?' · Last sync '+time(syncTs):''}</small>}
+        {!active&&primary?.last_sync_ts&&<small>Last device sync · {time(primary.last_sync_ts)}</small>}
+      </div>
+      <b className={active?'live':'mutedStatus'}>{active?'Connected':working?'Connecting…':bridgeToken?'Sync paused':'Not connected here'}</b>
     </div>
-    {guidance.length>0&&<div style={{marginTop:14}}><h3>Administrator permission guidance</h3>{guidance.map((g,i)=><article key={i}><b>{g.channel} · {g.status}</b><p>{g.summary} {g.action}</p>{g.admin_command_example&&<small><code>{g.admin_command_example}</code></small>}</article>)}</div>}
-    {!bridgeToken&&paired&&<p>Bridge session is inactive in this tab (refreshing or closing a tab clears the in-memory session token). Click Reconnect and enter a fresh single-use approval code from the agent console to resume live sync.</p>}
-    {permStatus==='denied'&&<p className="down">Browser Local Network Access is denied. Open site settings in Chrome or Edge, allow Local Network Access for {location.origin}, and reload this page.</p>}
-    {message&&<p>{message}</p>}
-    {admin&&<div className="line" style={{flexWrap:'wrap',justifyContent:'flex-start',marginTop:12}}>
-      <button type="button" disabled={working||!port} onClick={startPairing}>Pair Device</button>
-      <button type="button" disabled={working||!port} onClick={()=>{setMode('reconnecting');setApprovalCode('');setPairingCode('');setMessage('Enter the fresh single-use approval code shown in start-cloud-monitor.cmd to reconnect.')}}>Reconnect</button>
-      <button type="button" disabled={working||(!bridgeToken&&!primary?.session_active)} onClick={()=>disconnect(primary?.id)}>Disconnect Device</button>
-      <button type="button" disabled={working||!primary||primary.status!=='paired'} onClick={()=>unpair(primary?.id)}>Unpair Device</button>
-      <button type="button" className="quiet" disabled={working} onClick={refreshBridgeStatus}><RefreshCw/>Refresh Status</button>
+    {admin&&<div className="monitorActions">
+      {bridgeToken?<button disabled={working} onClick={()=>disconnect(connectedId)}>Stop sync</button>:
+        <button disabled={working||!port} onClick={()=>completePairing()}><RefreshCw/>Check connection</button>}
+      {permStatus==='denied'&&<p className="down">Allow Local Network Access in the browser settings for this site.</p>}
+      {message&&<small role="status">{message}</small>}
     </div>}
+    <details className="deviceDetails"><summary>Windows settings and diagnostics</summary>
+      <Measurement values={{device:primary?.id,connection:connState,log_coverage:covPct+'%',last_collection:collTs?time(collTs):null,
+        last_heartbeat:hb?time(hb):null,last_sync:syncTs?time(syncTs):null,collected:collectedCnt,pending,retries:bridgeStatus?.retry_count??primary?.retry_count,
+        failed:bridgeStatus?.failed_count??primary?.failed_count,queue_usage:util,security:chBadge('security'),defender:chBadge('defender'),
+        system:chBadge('system'),application:chBadge('application'),browser_permission:permStatus,
+        ...(role!=='viewer'?{'Receipt key fingerprint':bridgeStatus?.receipt_key_fingerprint||info.receipt_key_fingerprint}:{})}}/>
+      {guidance.map((g,i)=><article key={i}><b>{g.channel} · {g.status}</b><p>{g.summary} {g.action}</p>{g.admin_command_example&&<small><code>{g.admin_command_example}</code></small>}</article>)}
+      {admin&&<div className="manualActions">
+        {!bridgeToken&&<button disabled={working||!port} onClick={startPairing}>Use an approval code</button>}
+        {!bridgeToken&&paired&&<button disabled={working} onClick={()=>{setMode('reconnecting');setApprovalCode('');setPairingCode('')}}>Reconnect manually</button>}
+        {!bridgeToken&&primary?.session_active&&<button disabled={working} onClick={()=>disconnect(primary.id)}>Stop device session</button>}
+        {primary?.status==='paired'&&<button className="quiet" disabled={working} onClick={()=>unpair(primary.id)}>Remove device</button>}
+        <button className="quiet" disabled={working} onClick={refreshBridgeStatus}>Refresh status</button>
+      </div>}
     {admin&&mode==='pairing'&&<form onSubmit={completePairing} style={{marginTop:14}}>
       <p>Run <code>start-cloud-monitor.cmd</code> on this PC and copy the local approval code printed in that console window. Secrets are cleared from memory immediately after pairing.</p>
       <div className="line" style={{justifyContent:'flex-start',flexWrap:'wrap',marginTop:8}}>
@@ -546,6 +576,7 @@ function WindowsBridge({role,data,visible}){
       {info.delivery_history.length?<div className="scroll"><table><thead><tr>{['Time','Device','Accepted','Duplicates','Failed','Status'].map(k=><th key={k}>{k}</th>)}</tr></thead>
       <tbody>{info.delivery_history.map(h=><tr key={h.id}><td>{time(h.ts)}</td><td>{h.device_id}</td><td>{h.accepted_count}</td><td>{h.duplicate_count}</td><td>{h.failed_count}</td><td><span className={h.status==='accepted'?'benign':h.status==='partial'?'flagged':'malicious'}>{h.status}</span></td></tr>)}</tbody></table></div>:<p>No delivery receipts recorded yet.</p>}
     </details>}
+    </details>
   </section>
 }
 function formatBytes(n){
@@ -639,8 +670,8 @@ function Monitoring({data}){
   const net=flow?.context
   const features=data.sensors.find(e=>e.kind==='flow' && e.features)?.features||{}
   const samples=features.baseline_samples??0
-  return <><section><h2>Windows collector</h2>
-    <p className={live?'live':'down'}>{live?'Collecting locally':host?'No recent sample':'Waiting for first sample'} {host&&' · '+time(host.ts)}</p>
+  return host||net?<details className="sensorHistory"><summary>Windows collector · Latest samples and network history</summary><section><h2>Windows collector</h2>
+    <p className={live?'live':'down'}>{live?'Recent Windows sample':host?'No recent sample':'Waiting for first sample'} {host&&' · '+time(host.ts)}</p>
     {host&&<p>Device {ctx.device} · Security log {ctx.security_log?'connected':'unavailable'} · Defender log {ctx.defender_log?'connected':'unavailable'}</p>}
     {net&&<div className="metrics">{[['Processes',ctx?.processes],['New processes',ctx?.started],['TCP connections',net.connections],['Destinations',net.destinations],['Remote ports',net.ports],['Sent (KB)',Math.round(net.sent/1024)],['Received (KB)',Math.round(net.received/1024)]].map(([k,v])=><div key={k}><small>{k}</small><strong>{v}</strong></div>)}</div>}
     {net&&<small>Transfer across all interfaces in {net.duration}s. TCP counts are snapshots.</small>}
@@ -650,7 +681,7 @@ function Monitoring({data}){
     <div className="metrics">{net.top_processes.map((v,i)=><div key={i}><small>{v.process}</small><strong>{v.connections}</strong></div>)}</div></>}
   </section><section><h2>Network history</h2>
   <div className="scroll"><table><thead><tr>{['Time','TCP','Destinations','Ports','Bytes sent','Bytes received'].map(k=><th key={k}>{k}</th>)}</tr></thead>
-  <tbody>{data.sensors.filter(e=>e.kind==='flow').map(e=><tr key={e.ts}><td>{time(e.ts)}</td>{['connections','destinations','ports','sent','received'].map(k=><td key={k}>{e.context[k].toLocaleString()}</td>)}</tr>)}</tbody></table></div></section></>
+  <tbody>{data.sensors.filter(e=>e.kind==='flow').map(e=><tr key={e.ts}><td>{time(e.ts)}</td>{['connections','destinations','ports','sent','received'].map(k=><td key={k}>{e.context[k]?.toLocaleString()??'—'}</td>)}</tr>)}</tbody></table></div></section></details>:null
 }
 
 function Sessions({data}){
@@ -765,7 +796,7 @@ function App(){
     <main aria-busy={busy}><div className="line"><div><h1>{page==='Incidents'?'Security overview':page}</h1><div className="health"><small className={online?"live":"down"}>{offline?"Disconnected":online?"Worker online":"No heartbeat"}</small><small>{data.database?(data.database==='postgresql'?'PostgreSQL':'SQLite'):'Protected DB'}</small><small>{data.pending} pending · {data.failed} failed</small></div></div>
     <Alerts data={data}/>{admin&&data.demo&&page==='Incidents'&&<button onClick={()=>run('replay')}><RefreshCw/>Replay demo</button>}
     {admin&&page==='Models'&&<button onClick={()=>run('train')}>Train candidate</button>}</div>
-    <WindowsBridge role={role} data={data} visible={page==='Monitoring'}/>
+    <WindowsBridge key={role} role={role} data={data} online={online} offline={offline} visible={page==='Monitoring'}/>
     <StoragePanel visible={page==='Storage'&&admin}/>
     {page==='Storage'?null:page==='Monitoring'?<Monitoring data={data}/>:page==='Sessions'?<Sessions data={data}/>:page==='Events'?<section><div className="line"><h2>Recent events</h2><div className="line" style={{gap:8,flexWrap:'wrap'}}><select aria-label="Event category" value={evCategory} onChange={e=>setEvCategory(e.target.value)}>{['all','authentication','privilege','account','audit','defender','process','system','application','network','host'].map(c=><option key={c} value={c}>{c==='all'?'All categories':c}</option>)}</select><input placeholder="Filter events" value={query} onChange={e=>search(e.target.value)}/></div></div>{period&&<button onClick={()=>limit(null)}>{time(period[0])} – {time(period[1])} <X/></button>}<p>Showing matches from the latest 100 events</p>{data.stream.filter(e=>(!period||e.ts>=period[0]&&e.ts<=period[1])&&(evCategory==='all'||e.context?.event_category===evCategory||e.context?.layer===evCategory)&&Object.values(e).join(' ').toLowerCase().includes(query.toLowerCase())).map(e=><article key={e.id}><div className="line"><b>{e.actor} · {e.kind.replaceAll('_',' ')} {e.context?.synthetic&&<span className="flagged">Synthetic</span>}</b><small>{time(e.ts)}</small></div>{e.source} · {e.context?.event_category||e.context?.layer}{e.context?.event_id>0?' · ID '+e.context.event_id:''} · {e.ip} · {e.target} · Risk {e.score??'pending'}</article>)}</section>:page==='Audit'?<section><History list={data.audit}/></section>:page==='Models'?<>
       <Benchmark/><p>{data.labels} confirmed labels · The newest 25% are held out for anomaly evaluation. Review false positives and misses before approval.</p>

@@ -656,6 +656,49 @@ def test_ed25519_receipts_trust_boundaries_pinning_rotation_and_backend_e2e():
         )
 
 
+def test_login_monitor_uses_one_time_admin_proof(tmp_path):
+    _run_isolated("""
+        import agent, api, httpx, threading
+        from fastapi.testclient import TestClient
+        origin = "http://127.0.0.1:8000"
+        cfg = agent.load_bridge_config()
+        queue = agent.EventQueue(cfg["db_path"], max_size=20)
+        state = agent.BridgeState(queue, agent.CredentialStore(cfg["cred_path"]), "a"*12, cfg)
+        server = agent.create_bridge_server(state, host="127.0.0.1", port=0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with TestClient(api.app, base_url=origin) as app, httpx.Client(
+                base_url=f"http://127.0.0.1:{server.server_port}", headers={"Origin":origin}, trust_env=False
+            ) as local:
+                assert local.post('/auto',json={'auto':'challenge'}).status_code == 403
+                cfg.update(auto_origin=origin, receipt_public_key=app.get('/api/monitor-key').json()['public_key'])
+                challenge = local.post('/auto',json={'auto':'challenge'}).json()
+                for role in ('viewer','admin'):
+                    login = app.post('/api/login',headers={'Origin':origin,'X-CSRF-Token':app.get('/api/csrf').json()['csrf']},
+                                     json={'role':role,'password':role+'-bridge-sec-password-1'})
+                    headers = {'Origin':origin,'X-CSRF-Token':login.json()['csrf']}
+                    ticket = app.post('/api/devices/auto',json=challenge,headers=headers)
+                    assert ticket.status_code == (403 if role=='viewer' else 200)
+                proof = {'proof':ticket.json()['proof']}
+                assert local.post('/auto',json={'proof':'0'*128}).status_code == 403
+                session = local.post('/auto',json=proof).json()
+                assert local.post('/auto',json=proof).status_code == 403
+                confirm = app.post('/api/devices/confirm',headers=headers,json={
+                    'pairing_code':ticket.json()['pairing_code'],'device_id':session['device_id'],
+                    'label':'Test PC','bridge_token':session['bridge_token'],'paired_origin':origin})
+                assert confirm.status_code == 200
+                token = {'X-Bridge-Token':session['bridge_token']}
+                assert local.post('/pair/complete',headers=token,json=confirm.json()).status_code == 200
+                assert local.get('/samples',headers=token).status_code == 200
+                assert local.post('/unpair',headers=token,json={}).status_code == 200
+                assert local.post('/auto',json={'auto':'challenge'}).status_code == 403
+        finally:
+            server.shutdown()
+            server.server_close()
+            queue.close()
+    """, _base_env(tmp_path, AGENT_DB_PATH=str(tmp_path/'agent.db'), AGENT_CRED_PATH=str(tmp_path/'test.dpapi')))
+
+
 def test_frontend_bridge_lna_and_no_insecure_storage():
     src = (ROOT.parent / "web" / "app.jsx").read_text(encoding="utf-8")
     assert "local-network-access" in src

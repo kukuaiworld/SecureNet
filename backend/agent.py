@@ -37,6 +37,7 @@ _ALLOWED_PATHS = {
     "/status": "GET",
     "/samples": "GET",
     "/pair": "POST",
+    "/auto": "POST",
     "/pair/complete": "POST",
     "/ack": "POST",
     "/disconnect": "POST",
@@ -795,6 +796,28 @@ class BridgeState:
                 return 403, "Origin mismatch for active bridge session"
         return 200, "ok"
 
+    def automatic_session(self, body, origin):
+        """Only available for a locally enabled collector and its selected site."""
+        if not origin or origin != self.config.get("auto_origin"):
+            return 403, {"detail": "Automatic monitoring is off on this PC"}
+        with self._lock:
+            if body.get("auto") == "challenge":
+                self._challenge = secrets.token_hex(32)
+                self._challenge_until = self.clock() + 45
+                return 200, {"challenge": self._challenge}
+            nonce = getattr(self, "_challenge", None)
+            proof = body.get("proof")
+            if (not nonce or self.clock() >= self._challenge_until or
+                    not isinstance(proof, str) or not _HEX128_RE.fullmatch(proof)):
+                return 403, {"detail": "Fresh administrator login required"}
+            verifier = Ed25519PublicKey.from_public_bytes(bytes.fromhex(self.config["receipt_public_key"]))
+            try:
+                verifier.verify(bytes.fromhex(proof), f"sentinel-monitor-v1|{origin}|{nonce}".encode())
+            except InvalidSignature:
+                return 403, {"detail": "Invalid administrator authorization"}
+            self._challenge = None
+            return self._issue_session(origin)
+
     def start_session(self, approval_code: str, origin: str):
         if not isinstance(approval_code, str) or not approval_code:
             return 403, {"detail": "Invalid or expired approval code"}
@@ -804,7 +827,13 @@ class BridgeState:
                 return 403, {"detail": "Invalid or expired approval code"}
             if not hmac.compare_digest(_digest(approval_code).encode(), self._approval_hash.encode()):
                 return 403, {"detail": "Invalid or expired approval code"}
-            # Single-use: consume approval code atomically and allow exactly one /pair/complete call.
+            return self._issue_session(origin)
+
+    def _issue_session(self, origin):
+        with self._lock:
+            stamp = float(self.clock())
+            self._challenge = None
+            self._last_poll = 0
             self._approval_used = True
             token = secrets.token_urlsafe(32)
             sess_exp = stamp + self.config["session_ttl"]
@@ -917,6 +946,7 @@ class BridgeState:
 
     def disconnect(self):
         with self._lock:
+            self._challenge = None
             self._token_hash = None
             self._session_expires_ts = 0.0
             self._session_origin = None
@@ -927,6 +957,8 @@ class BridgeState:
 
     def unpair(self):
         with self._lock:
+            self._challenge = None
+            self.config.pop("auto_origin", None)
             self._token_hash = None
             self._session_expires_ts = 0.0
             self._session_origin = None
@@ -1097,6 +1129,8 @@ def create_bridge_server(state: BridgeState, host: str = None, port: int = None)
             if path == "/status":
                 self._send_json(200, snap, origin=origin)
                 return
+            with state._lock:
+                state._last_poll = state.clock()
             # Strictly read-only: never deletes or mutates queue rows.
             status_bytes = len(json.dumps(snap, separators=(",", ":")).encode("utf-8"))
             envelope_overhead = status_bytes + 512
@@ -1113,11 +1147,14 @@ def create_bridge_server(state: BridgeState, host: str = None, port: int = None)
             if not path:
                 return
             try:
-                if path == "/pair":
+                if path in ("/pair", "/auto"):
                     body = self._read_json_body(origin)
                     if body is None:
                         return
-                    code, resp = state.start_session(body.get("approval_code", ""), origin)
+                    if path == "/auto":
+                        code, resp = state.automatic_session(body, origin)
+                    else:
+                        code, resp = state.start_session(body.get("approval_code", ""), origin)
                     self._send_json(code, resp, origin=origin)
                     return
                 auth_code, auth_msg = state.verify_token((self.headers.get("X-Bridge-Token") or "").strip(), origin)
@@ -1259,11 +1296,27 @@ class HostTelemetryRunner:
         }
 
 
+def enable_login_monitor(cfg):
+    origin = os.getenv("SENTINEL_URL", "").rstrip("/")
+    if not origin.startswith("https://") or origin not in cfg["trusted_origins"]:
+        raise ValueError("Set SENTINEL_URL to an explicitly trusted HTTPS site")
+    with httpx.Client(timeout=12, trust_env=False, follow_redirects=False) as client:
+        resp = client.get(origin + "/api/monitor-key")
+        resp.raise_for_status()
+        key = validate_receipt_public_key(resp.json()["public_key"])
+    if not key or (cfg["receipt_public_key"] and key != cfg["receipt_public_key"]):
+        raise ValueError("Monitor verification key mismatch")
+    cfg.update(auto_origin=origin, receipt_public_key=key, trusted_origins=frozenset([origin]))
+    print("Automatic Windows sync enabled during administrator sessions on", origin, flush=True)
+
+
 def main():
     import msvcrt
 
     bridge_mode = "--bridge" in sys.argv
     cfg = load_bridge_config()
+    if bridge_mode and "--auto-connect" in sys.argv:
+        enable_login_monitor(cfg)
     import host_telemetry
     host_cfg = host_telemetry.load_host_monitor_config(bridge_max_body_bytes=cfg["max_body_bytes"])
     dev_id = _device_id()
@@ -1331,6 +1384,14 @@ def main():
                 now_m = time.monotonic()
                 if state is not None:
                     state.ensure_fresh_approval_if_needed()
+                    if "--auto-connect" in sys.argv:
+                        with state._lock:
+                            active = (state._token_hash and not state._pairing_pending
+                                      and state._session_expires_ts > state.clock()
+                                      and state.clock() - getattr(state, "_last_poll", 0) < 30)
+                        if not active:
+                            time.sleep(1)
+                            continue
                 cycle_collected = 0
                 event_polled = False
                 if (now_m - last_event_poll) >= coll_cfg["poll_interval"]:

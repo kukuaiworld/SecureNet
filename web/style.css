@@ -175,6 +175,28 @@ aside h3+small{margin-bottom:10px}
 aside .line{font-size:14px;flex-wrap:nowrap;padding-block:12px}
 aside summary{font-weight:600;padding-block:6px}
 .seeTimeline{margin-top:20px}
+.monitor{padding:24px 26px}
+.monitorRow{display:grid;grid-template-columns:42px 1fr auto;align-items:start;gap:16px}
+.monitorRow p{margin:3px 0 6px;max-width:66ch}
+.monitorRow>b{font-size:13px;white-space:nowrap}
+.monitorIcon{display:grid;place-items:center;background:#eef4fb;color:var(--blue);width:42px;height:42px;border-radius:10px}
+.windowsRow{border-top:1px solid var(--line);margin-top:24px;padding-top:24px}
+.monitor details,.monitorActions{margin-left:58px}
+.monitor summary,.sensorHistory>summary{font-size:13px;font-weight:600}
+.monitorActions,.manualActions{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin-top:12px}
+.monitorActions button,.manualActions button{font-size:13px}
+.mutedStatus{color:var(--sub);font-weight:500}
+.sensorHistory>summary{padding:12px 0}
+.monitor .measure{max-width:680px}
+@media(max-width:680px){
+.monitor{padding:18px}
+.monitorRow{grid-template-columns:32px 1fr;gap:8px 12px}
+.monitorRow>b{grid-column:2}
+.monitorIcon{width:32px;height:32px}
+.monitorIcon svg{width:19px}
+.monitor details,.monitorActions{margin-left:0}
+.monitor .line{flex-wrap:wrap}
+}
 .measure{margin:8px 0}
 .measure div{display:grid;grid-template-columns:44% 1fr;gap:10px;padding:6px 0;border-bottom:1px solid var(--line);font-size:13px}
 .measure dt{color:var(--sub)}

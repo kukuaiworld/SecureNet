@@ -1,5 +1,28 @@
 # Windows Agent Bridge Security, Pairing & Durable Delivery (Task 03D / 03D.1)
 
+## Automatic monitoring on sign-in
+
+Sign-in, sign-out and incident views are recorded by the application for all roles.
+For Windows logs, run `start-cloud-monitor.cmd` on the PC you want to monitor.
+It starts a visible collector with `--bridge --auto-connect` for the configured
+HTTPS site. Keep it open, sign in as Administrator and allow local network access
+if the browser asks. If you started the agent after signing in, select **Check connection**.
+No approval code is needed in this mode. Close the agent to stop it completely.
+
+The collector obtains a verification key from the configured site over HTTPS.
+An optional `BRIDGE_RECEIPT_PUBLIC_KEY` must match it. The admin session signs
+a single-use, origin-bound challenge valid for 45 seconds via the CSRF-protected
+`/api/devices/auto` endpoint. The existing device registration and signed delivery
+receipt checks still apply. The dashboard keeps the bridge token in memory.
+The agent pauses collection after 30 seconds without an authenticated poll.
+Queued events and log checkpoints survive pauses. Windows may return earlier
+log records on resumption. **Stop sync** ends the connection for this tab.
+Removing a device disables automatic access until the collector is restarted.
+
+For manual approval, start `python backend/agent.py --bridge` with the trusted
+origin configured and use **Windows settings and diagnostics**. The original
+manual approval flow is documented below.
+
 **Date:** 2026-12-29
 **Baselines:** `2ebad89` (Task 03C) → `f973e1b` (Task 03D) → Task 03D.1 trust-boundary & configuration hardening
 **Scope:** Secure loopback bridge authentication, explicit single-use expiring approval codes, asymmetric Ed25519 delivery receipts (zero signing secrets exposed to frontend JS), Windows DPAPI storage, persistent SQLite event queueing, configurable origins/ports, automatic recovery, and isolated real-Chromium verification. Windows security permissions and ML detection algorithms were not modified.

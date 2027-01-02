@@ -1250,6 +1250,23 @@ def create_pairing(who=Depends(admin_csrf)):
         "bridge_port": BRIDGE_PORT,
     }
 
+@app.get("/api/monitor-key")
+def monitor_key():
+    """Public verification key for a collector launched with a trusted HTTPS origin."""
+    return {"public_key": RECEIPT_PUBLIC_KEY_HEX}
+
+
+@app.post("/api/devices/auto")
+async def authorize_collector(request: Request, who=Depends(admin_csrf)):
+    origin = _resolve_paired_origin(None, request)
+    body = await read_json_limited(request, MAX_BODY_BYTES_DEFAULT, "/api/devices/auto", who)
+    nonce = body.get("challenge") if isinstance(body, dict) else None
+    if not isinstance(nonce, str) or not re.fullmatch(r"[a-f0-9]{64}", nonce):
+        raise HTTPException(422, "Invalid collector challenge")
+    proof = _RECEIPT_PRIVATE_KEY.sign(f"sentinel-monitor-v1|{origin}|{nonce}".encode()).hex()
+    return {**await asyncio.to_thread(create_pairing, who), "proof": proof}
+
+
 @app.post("/api/devices/confirm")
 async def confirm_pairing(request: Request, who=Depends(admin_csrf)):
     consume_limit("pairing", who, RATE_PAIRING_LIMIT, 300, "/api/devices/confirm", who)
