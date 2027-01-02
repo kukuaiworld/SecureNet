@@ -84,21 +84,62 @@ function Login({run,busy}){
 function History({list}){
   return <div className="history">{list.map(a=><article key={a.id}><small>{time(a.ts)} · {a.who}</small><b>{a.action} · {a.target.slice(0,8)}</b>{a.note}</article>)}</div>
 }
+const severity=n=>n>=90?'High':n>=75?'Elevated':'Moderate'
+const readable=k=>k.replaceAll('_',' ').replace(/^./,c=>c.toUpperCase())
+function explanation(row){
+  const signals=row.evidence.signals||{}
+  const stats=row.features||{}
+  if('Access → elevation → download' in signals)
+    return 'A successful sign-in was followed by a privilege change and a download. Check whether the user expected both actions.'
+  if('Suspicious HTTP request' in signals)
+    return 'The web model flagged a request as suspicious. Check the request path and the account that sent it.'
+  if('Failed attempts followed by access' in signals)
+    return 'A sign-in succeeded after several failed attempts. Confirm that the account owner signed in.'
+  if('Repeated login failures' in signals)
+    return `There were ${stats.failures||'multiple'} failed sign-ins. Check whether they came from a familiar device.`
+  const metric=Object.entries(row.evidence.deviations||{}).find(([,v])=>v?.observed!=null&&v.threshold!=null&&v.observed>v.threshold)
+  if(metric)return `${readable(metric[0])} reached ${metric[1].observed}, above the device threshold of ${metric[1].threshold}. Check for an expected change in activity.`
+  return 'Check the activity below against what you expect from this account or device before making a decision.'
+}
+function Measurement({values}){
+  return <dl className="measure">{Object.entries(values||{}).map(([k,v])=><div key={k}><dt>{readable(k)}</dt><dd>{v!==null&&typeof v==='object'?JSON.stringify(v):String(v??'—')}</dd></div>)}</dl>
+}
 function Drawer({row,close,run,role}){
   const [detail,set]=useState(null)
   useEffect(()=>{let mounted=true;api('incidents/'+row.id).then(x=>mounted&&set(x)).catch(e=>set({error:e.message}));return()=>{mounted=false}},[row.id,row.ts,row.status,row.score])
-  return <div className="shade" onClick={close}><aside onClick={e=>e.stopPropagation()}>
-    <button className="quiet right" onClick={close} aria-label="Close"><X/></button><small>INCIDENT / {row.id.slice(0,8)}</small>
-    <h2>{row.title} {row.evidence?.synthetic&&<span className="flagged">Synthetic</span>}</h2><p>{row.actor} · {row.source} · Risk {row.score}/100</p>
-    {row.evidence?.synthetic&&<small>Synthetic event fixture — excluded from ML training labels.</small>}
-    <p>{row.score>=90?'High':row.score>=75?'Elevated':'Moderate'} severity · Correlation {row.evidence.link_basis||row.evidence.confidence||'actor + time'} · {row.evidence.layers?.join(' + ')}</p>
-    {Object.entries(row.evidence.deviations||{}).map(([k,v])=><article key={k}><b>{k}</b>{Object.entries(v).map(([field,value])=>field+' '+value).join(' · ')}</article>)}
-    <h3>Evidence</h3>{Object.entries(row.evidence.signals).map(([k,v])=><div className="line" key={k}>{k}<b>{v}</b></div>)}
-    {row.source!=='windows'&&<div className="line">Isolation Forest · {row.version.slice(0,8)}<b>{row.evidence.anomaly}</b></div>}
-    <p>{Object.entries(row.features).map(([k,v])=>v+' '+k).join(' · ')}</p>
-    <h3>Event timeline</h3>{detail?.error||(!detail?'Loading…':detail.events.map(e=><article key={e.id}><small>{time(e.ts)} · {e.ip}</small><b>{e.context?.layer} · {e.kind.replaceAll('_',' ')} {e.id===row.evidence.trigger?' · Trigger':''}</b>{e.target} {!e.authorized?' · out of scope':''} {e.sensitive?' · sensitive':''} {e.size?e.size+' bytes':''}</article>))}
-    {detail?.history?.length>0&&<><h3>Review history</h3><History list={detail.history}/></>}
-    {!['benign','malicious'].includes(row.status)&&<form onSubmit={e=>{
+  const signals=Object.entries(row.evidence.signals||{}).sort((a,b)=>b[1]-a[1])
+  const [view,show]=useState('Summary')
+  const resolved=['benign','malicious'].includes(row.status)
+  return <div className="shade" onClick={close}><aside role="dialog" aria-label="Incident details" onClick={e=>e.stopPropagation()}>
+    <button autoFocus className="quiet right" onClick={close} aria-label="Close"><X/></button>
+    <small>Incident #{row.id.slice(0,8)} · {time(row.ts)}</small>
+    <h2>{row.title}</h2>
+    <div className="caseMeta"><b className={'risk '+severity(row.score)}>{severity(row.score)} risk · {row.score}/100</b>{readable(row.status)}
+      {row.evidence.synthetic&&<span className="testTag">Test event</span>}</div>
+    <p>{row.actor} · {readable(row.source)}</p>
+    <div className="caseTabs">{['Summary','Timeline','Review'].map(name=><button key={name} aria-pressed={view===name} onClick={()=>show(name)}>{name}</button>)}</div>
+    <div hidden={view!=='Summary'}>
+      <article className="why"><b>Why this was flagged</b>{explanation(row)}</article>
+      {row.evidence.synthetic&&<small>Simulated activity. Excluded from training labels.</small>}
+      <h3>Detection signals</h3>
+      <small>Each score is out of 100. The overall risk combines these signals.</small>
+      {signals.map(([k,v])=><div className="line" key={k}>{k}<b>{v}</b></div>)}
+      {!signals.length&&<p>{row.title}</p>}
+      <details><summary>Technical details</summary>
+        <Measurement values={{source:row.source,linked_by:row.evidence.link_basis||row.evidence.confidence||'actor + time',layers:row.evidence.layers?.join(', '),...(row.source!=='windows'?{isolation_forest:row.evidence.anomaly,model_version:row.version}:{})}}/>
+        {Object.entries(row.evidence.deviations||{}).map(([k,v])=><div key={k}><h3>{readable(k)}</h3><Measurement values={v}/></div>)}
+        <h3>Session measurements</h3><Measurement values={row.features}/>
+      </details>
+      <button className="seeTimeline" onClick={()=>show('Timeline')}>View event timeline <ArrowRight/></button>
+    </div>
+    <div hidden={view!=='Timeline'}><h3>Event timeline {detail?.events&&'('+detail.events.length+')'}</h3>
+      {detail?.error||(!detail?'Loading…':detail.events.length?detail.events.map(e=><article key={e.id}>
+        <small>{time(e.ts)} · {e.ip}</small><b>{readable(e.kind)} {e.id===row.evidence.trigger&&<span className="testTag">Trigger</span>}</b>
+        {[e.context?.layer,e.target,!e.authorized&&'out of scope',e.sensitive&&'sensitive',e.size>0&&e.size+' bytes'].filter(Boolean).join(' · ')}
+      </article>):'No events available.')}
+    </div>
+    <div hidden={view!=='Review'}>
+    {!resolved&&<form onSubmit={e=>{
       e.preventDefault();const {action,note}=Object.fromEntries(new FormData(e.target))
       const flag=['suspicious','looks legitimate'].includes(action)
       run('incidents/'+row.id,flag?{action:'flagged',opinion:action,note}:{action,note},close)
@@ -106,6 +147,9 @@ function Drawer({row,close,run,role}){
     <select name="action" aria-label="Decision">{row.status==='open'&&<><option value="suspicious">Flag · Suspicious</option><option value="looks legitimate">Flag · Looks legitimate</option></>}
     {role!=='viewer'&&['malicious','benign','inconclusive'].filter(v=>v!==row.status).map(v=><option key={v} value={v}>Verify · {v}</option>)}</select>
     <textarea required minLength={3} maxLength={500} name="note" placeholder="Explain your decision"/><small>Confirmed malicious and benign decisions are final.</small><button>Save review</button></>}</form>}
+    {resolved&&<p>Final decision · {readable(row.status)}</p>}
+    {detail?.history?.length>0&&<><h3>Review history</h3><History list={detail.history}/></>}
+    </div>
   </aside></div>
 }
 function Pulse({data,hours,range,go}){
@@ -115,13 +159,14 @@ function Pulse({data,hours,range,go}){
   const total=counts.reduce((a,b)=>a+b,0)
   const peak=Math.max(...counts,1)
   const groups=[['High',90,101],['Elevated',75,90],['Moderate',65,75]].map(([label,min,max])=>[label,incidents.filter(i=>i.score>=min&&i.score<max).length])
-  let angle=0
-  const stops=groups.map(([,n],i)=>{const start=angle;angle+=360*n/(incidents.length||1);return ['#bb4546','#d48a2a','#6884a6'][i]+' '+start+'deg '+angle+'deg'})
   return <div className="charts"><section><div className="line"><h2>Event activity</h2><div className="switch">{[1,6,24].map(h=><button key={h} aria-pressed={h===hours} onClick={()=>range(h)}>{h}h</button>)}</div></div>
   <small>{hover===null?total+' events in the last '+data.hours+'h':at(hover)+' – '+at(hover+1)+' · '+counts[hover]+' events'}</small>
   <div className="bars">{counts.map((n,i)=><button key={i} aria-label={at(i)+' · '+n+' events'} onFocus={()=>point(i)} onBlur={()=>point(null)} onMouseEnter={()=>point(i)} onMouseLeave={()=>point(null)} onClick={()=>go('Events', 'all', [end-(24-i)*data.hours*150,end-(23-i)*data.hours*150])}><i style={{height:n?100*n/peak+'%':2,opacity:n?1:.3}}/></button>)}</div>
   <div className="line">{[0,6,12,18,24].map(i=><small key={i}>{at(i)}</small>)}</div></section>
-  <section><h2>Incident risk</h2><small>Latest {incidents.length} incidents</small><div className="split"><div className="ring" style={{background:incidents.length?'conic-gradient('+stops.join(',')+')':'#253346'}}><b>{incidents.length}</b></div><div>{groups.map(([k,n])=><button key={k} onClick={()=>go('Incidents',k)}>{k}<b>{n}</b></button>)}</div></div></section></div>
+  <section><h2>Risk levels</h2><small>Choose a level to filter the incident list</small>
+    <div className="split">{groups.map(([k,n],idx)=><button key={k} className={k} onClick={()=>go('Incidents',k)}>
+      {k}<span>{['90–100','75–89','65–74'][idx]}</span><b>{n}</b><ChevronRight/>
+    </button>)}</div></section></div>
 }
 function WindowsBridge({role,data,visible}){
   const admin=role==='admin'
@@ -715,7 +760,7 @@ function App(){
   if(sort)visible.sort((a,b)=>b.score-a.score)
   const online=!offline&&data.worker&&data.clock-data.worker<16
   const menu=[['Incidents',Radio],['Events',Activity],['Monitoring',Layers],['Sessions',ShieldCheck],['Review queue',Inbox],['Models',Boxes],...(role==='viewer'?[]:[['Audit',ScrollText]]),...(admin?[['Storage',HardDrive]]:[])]
-  return <>{alert}<header><Brand/><nav>{menu.map(([name,Icon])=><button key={name} className={page===name?'selected':''} onClick={()=>{go(name)}}><Icon/>{name}</button>)}</nav>
+  return <>{alert}<header><Brand/><nav>{menu.map(([name,Icon])=><button key={name} aria-current={page===name?"page":undefined} className={page===name?'selected':''} onClick={()=>{go(name)}}><Icon/>{name}</button>)}</nav>
     <button className="quiet" title="Sign out" onClick={()=>run('logout',{},()=>{tab('Incidents');open(null)})}>{role}<LogOut/></button></header>
     <main aria-busy={busy}><div className="line"><div><h1>{page==='Incidents'?'Security overview':page}</h1><div className="health"><small className={online?"live":"down"}>{offline?"Disconnected":online?"Worker online":"No heartbeat"}</small><small>{data.database?(data.database==='postgresql'?'PostgreSQL':'SQLite'):'Protected DB'}</small><small>{data.pending} pending · {data.failed} failed</small></div></div>
     <Alerts data={data}/>{admin&&data.demo&&page==='Incidents'&&<button onClick={()=>run('replay')}><RefreshCw/>Replay demo</button>}
@@ -726,13 +771,13 @@ function App(){
       <Benchmark/><p>{data.labels} confirmed labels · The newest 25% are held out for anomaly evaluation. Review false positives and misses before approval.</p>
       {models.map(m=><section key={m.id}><div className="line"><h2>{m.id.slice(0,8)} · {m.state}</h2>{admin&&m.state!=='active'&&<button onClick={()=>run('models/'+m.id+'/'+(m.state==='candidate'?'approve':'rollback'))}>{m.state==='candidate'?'Approve & activate':'Roll back'}</button>}</div>
       <small>{time(m.ts)}</small><p>{Object.entries(m.metrics).map(([k,v])=>k.replaceAll('_',' ')+': '+v).join(' · ')}</p></section>)}</>:<>
-      {page==='Incidents'&&<><div className="stats">{[[Activity,'Events received',data.events],[Layers,'Open',incidents.filter(i=>i.status==='open').length],[TriangleAlert,'High risk (90+)',incidents.filter(i=>i.score>=90).length],[Flag,'Flagged',flagged.length]].map(([Icon,label,n],i)=><button onClick={()=>go(["Events","Incidents","Incidents","Review queue"][i],["all","open","High","all"][i])} key={label}><Icon/>{label}<strong>{n.toLocaleString()}</strong></button>)}</div><Pulse {...{data,hours,range,go}}/></>}
-      <section className="list" id="results"><div className="line"><h2>{page==='Incidents'?'Incidents':'Flagged incidents'}</h2><label className="search"><Search/><input type="search" placeholder="Search actor, signal or ID" value={query} onChange={e=>search(e.target.value)}/></label>
+      {page==='Incidents'&&<><div className="stats">{[[Activity,'Events received',data.events],[Layers,'Open incidents',incidents.filter(i=>i.status==='open').length],[TriangleAlert,'High risk (90+)',incidents.filter(i=>i.score>=90).length],[Flag,'Needs review',flagged.length]].map(([Icon,label,n],i)=><button onClick={()=>go(["Events","Incidents","Incidents","Review queue"][i],["all","open","High","all"][i])} key={label}><Icon/>{label}<strong>{n.toLocaleString()}</strong></button>)}</div><Pulse {...{data,hours,range,go}}/></>}
+      <section className="list cases" id="results"><div className="line"><h2>{page==='Incidents'?'Incidents':'Flagged incidents'}</h2><label className="search"><Search/><input type="search" aria-label="Search incidents" placeholder="Search incidents" value={query} onChange={e=>search(e.target.value)}/></label>
       {page==='Incidents'&&<select aria-label="Status" value={status} onChange={e=>filter(e.target.value)}>{['all','High','Elevated','Moderate','open','flagged','malicious','benign','inconclusive'].map(s=><option key={s} value={s}>{s==='all'?'All incidents':s}</option>)}</select>}</div>
-      <div className="scroll"><table><thead><tr>{['Risk','Detection','Actor','Status','Event time',''].map(k=><th key={k}>{k==='Risk'?<button className="quiet" onClick={()=>order(!sort)}>Risk {sort?'↓':'↕'}</button>:k}</th>)}</tr></thead><tbody>
-      {visible.map(i=><tr key={i.id} onClick={()=>open(i.id)}><td><b className={i.score>=90?'risk hot':i.score>=75?'risk':'risk mild'}>{i.score}</b></td><td><button className="quiet">{i.title} {i.evidence?.synthetic&&<span className="flagged">Synthetic</span>}</button><small>{i.source} / {i.id.slice(0,8)}</small></td><td>{i.actor}</td><td><span className={i.status}>{i.status}</span></td><td>{time(i.ts)}</td><td><ChevronRight/></td></tr>)}</tbody></table></div>
-      <p>{visible.length?visible.length+' results from the latest 500 incidents':'No matching incidents'}</p></section></>}
-    </main>{row&&<Drawer row={row} close={()=>open(null)} role={role} run={run}/>}</>
+      <div className="scroll"><table><thead><tr>{['Risk','What happened','User or device','Status','Event time',''].map(k=><th key={k}>{k==='Risk'?<button className="quiet" onClick={()=>order(!sort)}>Risk {sort?'↓':'↕'}</button>:k}</th>)}</tr></thead><tbody>
+      {visible.map(i=><tr key={i.id} onClick={()=>open(i.id)}><td><b className={"risk "+severity(i.score)}>{i.score}</b><small>{severity(i.score)}</small></td><td><button className="quiet">{i.title} {i.evidence?.synthetic&&<span className="testTag">Test</span>}</button><small>{readable(i.source)} � #{i.id.slice(0,8)}</small></td><td>{i.actor}</td><td><span className={i.status}>{i.status}</span></td><td>{time(i.ts)}</td><td><ChevronRight/></td></tr>)}</tbody></table></div>
+      <p>{visible.length?visible.length+' of '+incidents.length+' recent incidents':'No matching incidents'}</p></section></>}
+    </main>{row&&<Drawer key={row.id} row={row} close={()=>open(null)} role={role} run={run}/>}</>
 }
 createRoot(document.getElementById('root')).render(<App/>)
 
